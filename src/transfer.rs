@@ -17,6 +17,8 @@ pub struct TransferReport {
     pub bytes: u64,
     pub verified_bytes: u64,
     pub errors: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped_document_links: Vec<String>,
     pub cancelled: bool,
     pub destination_failed: bool,
     pub conflicts: u64,
@@ -120,6 +122,20 @@ mod platform {
             })
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
             .open(path)?;
+        let attr = attributes(&file)?;
+        // Only Cloud Files family tags are admitted. They don't redirect the pathname.
+        if attr.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            && attr.ReparseTag & !0xf000 != 0x9000_001a
+        {
+            return Err(io::Error::other("無法安全處理這個重新分析點或連結"));
+        }
+        if (attr.FileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0) != directory {
+            return Err(io::Error::other("檔案或資料夾類型不符"));
+        }
+        Ok(file)
+    }
+
+    fn attributes(file: &File) -> io::Result<FILE_ATTRIBUTE_TAG_INFO> {
         let mut attr = std::mem::MaybeUninit::<FILE_ATTRIBUTE_TAG_INFO>::uninit();
         let ok = unsafe {
             GetFileInformationByHandleEx(
@@ -132,17 +148,54 @@ mod platform {
         if ok == 0 {
             return Err(io::Error::last_os_error());
         }
-        let attr = unsafe { attr.assume_init() };
-        // Only Cloud Files family tags are admitted. They don't redirect the pathname.
-        if attr.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
-            && attr.ReparseTag & !0xf000 != 0x9000_001a
+        Ok(unsafe { attr.assume_init() })
+    }
+
+    // Windows deliberately denies LIST_DIRECTORY on the old Documents junctions.
+    // Inspect the link itself, keeping it pinned while reading the stored target.
+    fn matches_shell_junction(link: &Path, expected: &Path) -> io::Result<bool> {
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM,
+        };
+        const SHELL_FLAGS: u32 = FILE_ATTRIBUTE_HIDDEN
+            | FILE_ATTRIBUTE_SYSTEM
+            | FILE_ATTRIBUTE_DIRECTORY
+            | FILE_ATTRIBUTE_REPARSE_POINT;
+        const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xa000_0003;
+        let guard = fs::OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(link)?;
+        let attr = attributes(&guard)?;
+        if attr.FileAttributes & SHELL_FLAGS != SHELL_FLAGS
+            || attr.ReparseTag != IO_REPARSE_TAG_MOUNT_POINT
         {
-            return Err(io::Error::other("無法安全處理這個重新分析點或連結"));
+            return Ok(false);
         }
-        if (attr.FileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0) != directory {
-            return Err(io::Error::other("檔案或資料夾類型不符"));
-        }
-        Ok(file)
+        let target = fs::read_link(link)?;
+        Ok(target == expected || fs::canonicalize(expected).is_ok_and(|p| target == p))
+    }
+
+    pub(super) fn is_document_alias(link: &Path) -> bool {
+        let Some(name) = link.file_name() else {
+            return false;
+        };
+        let Some((_, id)) = [
+            ("My Music", "music"),
+            ("My Pictures", "pictures"),
+            ("My Videos", "videos"),
+        ]
+        .into_iter()
+        .find(|(alias, _)| name == *alias) else {
+            return false;
+        };
+        let Ok(documents) = crate::platform::known_folder("documents") else {
+            return false;
+        };
+        link.parent() == Some(documents.as_path())
+            && crate::platform::known_folder(id)
+                .is_ok_and(|expected| matches_shell_junction(link, &expected).unwrap_or(false))
     }
 
     pub(super) fn identity(file: &File) -> io::Result<Option<(u64, u64)>> {
@@ -169,6 +222,57 @@ mod platform {
             return Err(io::Error::other("目的檔案長度不符或資料仍需從雲端取得"));
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    mod document_alias_tests {
+        use super::*;
+        use std::process::Command;
+
+        #[test]
+        fn requires_hidden_system_junction_and_expected_target_under_real_documents() {
+            let disk = tempfile::tempdir().unwrap();
+            let expected = disk.path().join("Music");
+            fs::create_dir(&expected).unwrap();
+            let link = disk.path().join("My Music");
+            fs::create_dir(&link).unwrap();
+            assert!(!matches_shell_junction(&link, &expected).unwrap());
+            fs::remove_dir(&link).unwrap();
+            let make_link = Command::new("powershell.exe")
+                .args(["-NoProfile", "-NonInteractive", "-Command",
+                    "New-Item -ItemType Junction -Path $env:TEST_LINK -Target $env:TEST_TARGET -ErrorAction Stop | Out-Null"])
+                .env("TEST_LINK", &link).env("TEST_TARGET", &expected)
+                .output().unwrap();
+            assert!(
+                make_link.status.success(),
+                "{}",
+                String::from_utf8_lossy(&make_link.stderr)
+            );
+            assert!(!matches_shell_junction(&link, &expected).unwrap());
+            assert!(
+                Command::new("attrib.exe")
+                    .args(["+h", "+s", "/l"])
+                    .arg(&link)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            assert!(matches_shell_junction(&link, &expected).unwrap());
+            assert!(!matches_shell_junction(&link, &disk.path().join("elsewhere")).unwrap());
+            assert!(
+                !is_document_alias(&link),
+                "an unrelated Documents tree must not be excluded"
+            );
+        }
+
+        #[test]
+        #[ignore = "read-only check on Windows profiles with all three legacy Documents junctions"]
+        fn recognizes_installed_windows_document_aliases() {
+            let folder = crate::platform::known_folder("documents").unwrap();
+            for name in ["My Music", "My Pictures", "My Videos"] {
+                assert!(is_document_alias(&folder.join(name)), "{name}");
+            }
+        }
     }
 }
 
@@ -665,6 +769,17 @@ impl Copier<'_> {
             let dst = frame.destination.join(&name);
             self.activity("盤點", &src, 0, 0);
             let top = frame.source == source;
+            #[cfg(windows)]
+            if top
+                && matches!(operation, Operation::Backup { .. })
+                && platform::is_document_alias(&src)
+            {
+                (self.report)(format!("已略過 Windows 文件相容性連結：{}", src.display()));
+                self.result
+                    .skipped_document_links
+                    .push(name.to_string_lossy().into_owned());
+                continue;
+            }
             let processed = validate_name(&name).and_then(|()| {
                 if top && let Operation::Manual(pkg) = operation {
                     // A top-level source directory may map to an ancestor of the package.
