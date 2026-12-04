@@ -25,11 +25,16 @@ struct Request<'a> {
     version: &'a str,
 }
 fn label(s: &str) -> bool {
+    driver_model(s) && !s.contains('/')
+}
+
+// Windows treats model names as display strings. Inbox models include "Generic / Text Only".
+fn driver_model(s: &str) -> bool {
     !s.trim().is_empty()
         && s.trim() == s
         && s.encode_utf16().count() <= 255
         && !s.chars().any(char::is_control)
-        && !s.contains(['\\', '/', '*', '?', '[', ']'])
+        && !s.contains(['\\', '*', '?', '[', ']'])
 }
 fn builtin(s: &str) -> bool {
     let n = s.to_ascii_uppercase();
@@ -67,7 +72,7 @@ fn request<'a>(inv: &'a Inventory, q: &'a Row) -> Result<Request<'a>, String> {
     let port = field(q, "PortName");
     if !label(name)
         || name.contains(',')
-        || !label(driver)
+        || !driver_model(driver)
         || !label(port)
         || !field(q, "ComputerName").is_empty()
         || field(q, "Type").eq_ignore_ascii_case("Connection")
@@ -157,7 +162,7 @@ fn plan<'a>(
     if name.trim().is_empty()
         || name.encode_utf16().count() > 512
         || name.chars().any(char::is_control)
-        || !label(driver)
+        || !driver_model(driver)
     {
         return Err("無效的印表機或驅動名稱".into());
     }
@@ -375,4 +380,29 @@ pub fn restore_selected(
         }
     }
     Ok(ok)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn generic_text_only_is_a_valid_driver_for_local_and_manual_queues() {
+        let model = "Generic / Text Only";
+        let mut inv: Inventory = serde_json::from_value(serde_json::json!({
+            "queues": [{"Name": "Text printer", "DriverName": model, "PortName": "PORTPROMPT:"}],
+            "drivers": [{"Name": model, "InfPath": "prnge001.inf", "Provider": "Microsoft", "DriverVersion": "1"}],
+            "ports": [],
+            "default_printer": "",
+            "warnings": []
+        }))
+        .unwrap();
+        let (local, reason, _) = plan(&inv, &inv.queues[0]).unwrap();
+        assert_eq!(local.kind, "existing");
+        assert_eq!(local.driver, model);
+        assert!(reason.is_none());
+        inv.queues[0].insert("PortName".into(), "Vendor port".into());
+        let (manual, reason, _) = plan(&inv, &inv.queues[0]).unwrap();
+        assert_eq!(manual.kind, "driver_only");
+        assert_eq!(manual.driver, model);
+        assert!(reason.is_some());
+    }
 }
