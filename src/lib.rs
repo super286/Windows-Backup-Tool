@@ -1,6 +1,8 @@
 //! Portable Windows PC migration packages. Format 1 maps only top-level folders.
 pub mod bookmarks;
+mod migration;
 mod naming;
+pub use migration::{MigrationSelection, default_restore_source, restore_migration};
 mod platform;
 pub mod printers;
 pub use platform::{check_interactive_identity, current_process_elevated};
@@ -588,7 +590,9 @@ pub fn preview_options(package: &Path) -> Result<RestorePreview, String> {
             f.files,
             status_zh(&f.status)
         );
-        folder_ids.push(f.id);
+        if f.status != "pending" {
+            folder_ids.push(f.id);
+        }
     }
     text.push_str("舊機 IP 詳見 SOURCE_MACHINE_INFO.txt。人工 C、D 可指定目錄或自行處理。");
     if let Some(report) = &m.printers {
@@ -925,13 +929,30 @@ fn restore_system(
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(String),
 ) -> Result<RestoreCompletion, String> {
+    let mut result = restore_system_data(package, ids, manual_c, manual_d, cancel, progress)?;
+    append_name_choice(&mut result, open_name_settings);
+    save_user_report(&mut result, "restore-");
+    Ok(result)
+}
+
+fn restore_system_data(
+    package: &Path,
+    ids: Option<&[String]>,
+    manual_c: Option<&Path>,
+    manual_d: Option<&Path>,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(String),
+) -> Result<RestoreCompletion, String> {
     platform::check_interactive_identity()?;
     let targets = IDS
         .iter()
         .filter(|(id, _)| ids.is_none_or(|sel| sel.iter().any(|v| v == id)))
         .map(|(id, _)| (id.to_string(), platform::known_folder(id)))
         .collect::<Vec<_>>();
-    let mut result = run_restore(package, &targets, ids, manual_c, manual_d, cancel, progress)?;
+    run_restore(package, &targets, ids, manual_c, manual_d, cancel, progress)
+}
+
+fn append_name_choice(result: &mut RestoreCompletion, open_name_settings: bool) {
     result.message.push_str(if !open_name_settings {
         "電腦名稱：保留新機目前的名稱。\r\n"
     } else if result.complete {
@@ -939,14 +960,16 @@ fn restore_system(
     } else {
         "電腦名稱：本次還原未完整完成，保留新機名稱。\r\n"
     });
+}
+
+fn save_user_report(result: &mut RestoreCompletion, prefix: &str) {
     let record = std::env::var_os("LOCALAPPDATA")
         .ok_or_else(|| "找不到本機應用程式資料夾".to_string())
         .and_then(|base| {
-            save_restore_report(Path::new(&base), "restore-", &result.message)
+            save_restore_report(Path::new(&base), prefix, &result.message)
                 .map_err(|e| e.to_string())
         });
-    attach_report_path(&mut result, record);
-    Ok(result)
+    attach_report_path(result, record);
 }
 
 #[cfg(test)]
