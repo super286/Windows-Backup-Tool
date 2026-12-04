@@ -9,7 +9,11 @@ use std::time::Instant;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::{Com::*, LibraryLoader::GetModuleHandleW};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
+use windows_sys::Win32::UI::Controls::{
+    BST_CHECKED, EM_SETMARGINS, ICC_PROGRESS_CLASS, INITCOMMONCONTROLSEX, InitCommonControlsEx,
+    PBM_SETMARQUEE, PBS_MARQUEE,
+};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled, SetFocus};
 use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -22,11 +26,16 @@ const BROWSE_D: i32 = 203;
 const PREVIEW: i32 = 301;
 const START: i32 = 302;
 const CANCEL: i32 = 303;
+const OPEN_FOLDER: i32 = 304;
+const AUTO_CLOSE: i32 = 305;
 const OUTPUT: i32 = 401;
 const STATUS: i32 = 402;
 const CAPTION: i32 = 501;
 const C_LABEL: i32 = 502;
 const D_LABEL: i32 = 503;
+const HEADING: i32 = 504;
+const SCOPE: i32 = 505;
+const PROGRESS: i32 = 506;
 const ACTION: u32 = WM_APP + 1;
 const CLOSE_REQUEST: usize = 0xffff;
 
@@ -49,6 +58,46 @@ fn edit_path(window: HWND, id: i32) -> Option<PathBuf> {
 
 fn display_text(output: &str) -> String {
     output.replace("\r\n", "\n").replace('\n', "\r\n")
+}
+
+struct UiFont(HFONT);
+impl UiFont {
+    fn new(height: i32, weight: u32) -> Self {
+        Self(unsafe {
+            CreateFontW(
+                -height,
+                0,
+                0,
+                0,
+                weight as i32,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET.into(),
+                OUT_DEFAULT_PRECIS.into(),
+                CLIP_DEFAULT_PRECIS.into(),
+                CLEARTYPE_QUALITY.into(),
+                0,
+                wide("Microsoft JhengHei UI").as_ptr(),
+            )
+        })
+    }
+    fn apply(&self, window: HWND, id: i32) {
+        if !self.0.is_null() {
+            unsafe {
+                SendMessageW(GetDlgItem(window, id), WM_SETFONT, self.0 as usize, 1);
+            }
+        }
+    }
+}
+impl Drop for UiFont {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                DeleteObject(self.0);
+            }
+        }
+    }
 }
 
 fn dialog(window: HWND, title: &str, text: &str, style: u32) -> i32 {
@@ -128,21 +177,34 @@ fn layout(window: HWND) {
                 MoveWindow(child, x, y, width, height, 1);
             }
         };
+        if !restore {
+            move_to(HEADING, 20, 15, w - 40, 36);
+            move_to(SCOPE, 20, 56, w - 40, 25);
+            move_to(CAPTION, 20, 94, 98, 24);
+            move_to(PACKAGE, 120, 87, w - 235, 32);
+            move_to(BROWSE, w - 104, 87, 84, 32);
+            move_to(OUTPUT, 20, 133, w - 40, (h - 268).max(65));
+            move_to(PROGRESS, 20, h - 125, w - 40, 8);
+            move_to(AUTO_CLOSE, 20, h - 106, w - 40, 24);
+            move_to(OPEN_FOLDER, 20, h - 79, w - 40, 24);
+            move_to(STATUS, 20, h - 41, (w - 298).max(145), 25);
+            move_to(CANCEL, w - 258, h - 49, 108, 34);
+            move_to(START, w - 140, h - 49, 120, 34);
+            return;
+        }
         move_to(CAPTION, 16, 14, w - 32, 22);
         move_to(PACKAGE, 16, 39, w - 125, 29);
         move_to(BROWSE, w - 101, 38, 85, 31);
-        if restore {
-            for (row, label, edit, button) in [
-                (0, C_LABEL, MANUAL_C, BROWSE_C),
-                (1, D_LABEL, MANUAL_D, BROWSE_D),
-            ] {
-                let y = 78 + row * 35;
-                move_to(label, 16, y + 4, 150, 24);
-                move_to(edit, 174, y, w - 283, 28);
-                move_to(button, w - 101, y - 1, 85, 30);
-            }
+        for (row, label, edit, button) in [
+            (0, C_LABEL, MANUAL_C, BROWSE_C),
+            (1, D_LABEL, MANUAL_D, BROWSE_D),
+        ] {
+            let y = 78 + row * 35;
+            move_to(label, 16, y + 4, 150, 24);
+            move_to(edit, 174, y, w - 283, 28);
+            move_to(button, w - 101, y - 1, 85, 30);
         }
-        let y = if restore { 155 } else { 82 };
+        let y = 155;
         move_to(STATUS, 16, y, w - 32, 23);
         move_to(OUTPUT, 16, y + 26, w - 32, (h - y - 86).max(38));
         move_to(PREVIEW, 16, h - 47, 123, 32);
@@ -176,8 +238,18 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, w: WPARAM, l: LPAR
             }
             WM_GETMINMAXINFO => {
                 let limits = &mut *(l as *mut MINMAXINFO);
-                limits.ptMinTrackSize = POINT { x: 540, y: 450 };
+                limits.ptMinTrackSize = if GetDlgItem(window, HEADING).is_null() {
+                    POINT { x: 540, y: 450 }
+                } else {
+                    POINT { x: 700, y: 490 }
+                };
                 0
+            }
+            WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC if !GetDlgItem(window, HEADING).is_null() => {
+                let dc = w as HDC;
+                SetBkColor(dc, GetSysColor(COLOR_WINDOW));
+                SetTextColor(dc, GetSysColor(COLOR_WINDOWTEXT));
+                GetSysColorBrush(COLOR_WINDOW) as LRESULT
             }
             WM_DESTROY => {
                 PostQuitMessage(0);
@@ -198,10 +270,15 @@ enum Operation {
     },
 }
 
+enum Finished {
+    Text(String),
+    Backup(pc_transfer::BackupCompletion),
+}
+
 struct Job {
     cancel: Arc<AtomicBool>,
     activity: Arc<Mutex<Option<String>>>,
-    result: mpsc::Receiver<Result<String, String>>,
+    result: mpsc::Receiver<Result<Finished, String>>,
     preview: Option<PathBuf>,
     started: Instant,
     last_activity: Instant,
@@ -231,7 +308,16 @@ impl App {
     }
     fn refresh(&self) {
         let idle = self.job.is_none();
-        for id in [PACKAGE, BROWSE, MANUAL_C, MANUAL_D, BROWSE_C, BROWSE_D] {
+        for id in [
+            PACKAGE,
+            BROWSE,
+            MANUAL_C,
+            MANUAL_D,
+            BROWSE_C,
+            BROWSE_D,
+            OPEN_FOLDER,
+            AUTO_CLOSE,
+        ] {
             self.enable(id, idle);
         }
         let path = edit_path(self.window, PACKAGE);
@@ -246,6 +332,19 @@ impl App {
                 .as_ref()
                 .is_some_and(|j| j.preview.is_none() && !j.cancel.load(Ordering::Relaxed)),
         );
+        if !self.restore {
+            unsafe {
+                ShowWindow(
+                    GetDlgItem(self.window, CANCEL),
+                    if idle { SW_HIDE } else { SW_SHOWNA },
+                );
+                let bar = GetDlgItem(self.window, PROGRESS);
+                if (IsWindowVisible(bar) != 0) == idle {
+                    ShowWindow(bar, if idle { SW_HIDE } else { SW_SHOWNA });
+                    SendMessageW(bar, PBM_SETMARQUEE, usize::from(!idle), 45);
+                }
+            }
+        }
     }
     fn start(&mut self, operation: Operation) {
         let cancel = Arc::new(AtomicBool::new(false));
@@ -266,15 +365,18 @@ impl App {
                     }
                 };
                 let outcome = match operation {
-                    Operation::Preview(p) => pc_transfer::preview(&p),
-                    Operation::Backup(p) => pc_transfer::backup(&p, &token, &mut progress),
+                    Operation::Preview(p) => pc_transfer::preview(&p).map(Finished::Text),
+                    Operation::Backup(p) => {
+                        pc_transfer::backup_outcome(&p, &token, &mut progress).map(Finished::Backup)
+                    }
                     Operation::Restore { package, c, d } => pc_transfer::restore(
                         &package,
                         c.as_deref(),
                         d.as_deref(),
                         &token,
                         &mut progress,
-                    ),
+                    )
+                    .map(Finished::Text),
                 };
                 let _ = send.send(outcome);
             });
@@ -319,7 +421,48 @@ impl App {
             let was_preview = preview.is_some();
             self.job = None;
             let (status, detail) = match result {
-                Ok(detail) => {
+                Ok(Finished::Backup(done)) => {
+                    let mut detail = done.message;
+                    let checked = |id| unsafe {
+                        SendMessageW(GetDlgItem(self.window, id), BM_GETCHECK, 0, 0)
+                            == BST_CHECKED as isize
+                    };
+                    let mut open_failed = false;
+                    if checked(OPEN_FOLDER) {
+                        let code = unsafe {
+                            ShellExecuteW(
+                                self.window,
+                                wide("open").as_ptr(),
+                                wide(&done.directory).as_ptr(),
+                                null(),
+                                null(),
+                                SW_SHOWNORMAL,
+                            )
+                        } as isize;
+                        if code <= 32 {
+                            use std::fmt::Write;
+                            let _ = write!(
+                                detail,
+                                "\r\n無法開啟本次備份資料夾（Windows 代碼 {code}）。"
+                            );
+                            open_failed = true;
+                        }
+                    }
+                    if checked(AUTO_CLOSE) && done.complete && !open_failed {
+                        unsafe {
+                            PostMessageW(self.window, WM_CLOSE, 0, 0);
+                        }
+                    }
+                    (
+                        if done.complete {
+                            "備份完成"
+                        } else {
+                            "請查看本次備份的未完成項目。"
+                        },
+                        detail,
+                    )
+                }
+                Ok(Finished::Text(detail)) => {
                     if was_preview {
                         self.previewed = preview;
                     }
@@ -488,18 +631,39 @@ impl App {
 
 fn open(restore: bool) -> Result<(), String> {
     unsafe {
+        if !restore {
+            let init = INITCOMMONCONTROLSEX {
+                dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
+                dwICC: ICC_PROGRESS_CLASS,
+            };
+            if InitCommonControlsEx(&init) == 0 {
+                return Err("無法初始化 Windows 進度控制項。".into());
+            }
+        }
         let instance = GetModuleHandleW(null());
         let class = wide("WesPcTransferWindow");
         let wc = WNDCLASSW {
             lpfnWndProc: Some(window_proc),
             hInstance: instance,
             hCursor: LoadCursorW(null_mut(), IDC_ARROW),
-            hbrBackground: (COLOR_BTNFACE + 1) as usize as HBRUSH,
+            hbrBackground: GetSysColorBrush(if restore { COLOR_BTNFACE } else { COLOR_WINDOW }),
             lpszClassName: class.as_ptr(),
             ..zeroed()
         };
         if RegisterClassW(&wc) == 0 {
             return Err(format!("註冊視窗失敗，代碼 {}", GetLastError()));
+        }
+        let (mut x, mut y, mut width, mut height) = (CW_USEDEFAULT, CW_USEDEFAULT, 750, 475);
+        if !restore {
+            width = 900;
+            height = 650;
+            let mut area: RECT = zeroed();
+            if SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut area as *mut RECT).cast(), 0) != 0 {
+                width = width.min(area.right - area.left);
+                height = height.min(area.bottom - area.top);
+                x = area.left + (area.right - area.left - width) / 2;
+                y = area.top + (area.bottom - area.top - height) / 2;
+            }
         }
         let window = CreateWindowExW(
             WS_EX_CONTROLPARENT,
@@ -507,14 +671,14 @@ fn open(restore: bool) -> Result<(), String> {
             wide(if restore {
                 "換機還原"
             } else {
-                "換機備份"
+                concat!("通用 Windows 備份工具 ", env!("CARGO_PKG_VERSION"))
             })
             .as_ptr(),
             WS_OVERLAPPEDWINDOW,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            750,
-            475,
+            x,
+            y,
+            width,
+            height,
             null_mut(),
             null_mut(),
             instance,
@@ -525,6 +689,16 @@ fn open(restore: bool) -> Result<(), String> {
         }
         let edit = WS_TABSTOP | ES_AUTOHSCROLL as u32;
         let button = WS_TABSTOP | BS_PUSHBUTTON as u32;
+        if !restore {
+            control(window, HEADING, "STATIC", "通用 Windows 備份工具", 0)?;
+            control(
+                window,
+                SCOPE,
+                "STATIC",
+                "自動備份個人資料夾。其他檔案可在完成後手動補入 drive_C、drive_D。",
+                0,
+            )?;
+        }
         control(
             window,
             CAPTION,
@@ -532,7 +706,7 @@ fn open(restore: bool) -> Result<(), String> {
             if restore {
                 "備份資料夾"
             } else {
-                "儲存備份的位置"
+                "目的地根目錄"
             },
             0,
         )?;
@@ -555,7 +729,7 @@ fn open(restore: bool) -> Result<(), String> {
             if restore {
                 "選取備份資料夾後，先預覽內容。"
             } else {
-                "選擇目的地後，開始備份目前登入者的資料。"
+                "按下開始，在目的地建立本次備份資料夾。"
             },
             0,
         )?;
@@ -568,6 +742,37 @@ fn open(restore: bool) -> Result<(), String> {
         )?;
         if restore {
             control(window, PREVIEW, "BUTTON", "預覽備份內容", button)?;
+        } else {
+            control(window, PROGRESS, "msctls_progress32", "", PBS_MARQUEE)?;
+            ShowWindow(GetDlgItem(window, PROGRESS), SW_HIDE);
+            let check = WS_TABSTOP | BS_AUTOCHECKBOX as u32;
+            control(
+                window,
+                AUTO_CLOSE,
+                "BUTTON",
+                "備份成功後自動關閉程式",
+                check,
+            )?;
+            control(
+                window,
+                OPEN_FOLDER,
+                "BUTTON",
+                "完成後開啟本次備份資料夾",
+                check,
+            )?;
+            SendMessageW(
+                GetDlgItem(window, OPEN_FOLDER),
+                BM_SETCHECK,
+                BST_CHECKED as usize,
+                0,
+            );
+            match pc_transfer::default_backup_destination() {
+                Ok(p) => set_text(GetDlgItem(window, PACKAGE), p.as_os_str()),
+                Err(e) => set_text(
+                    GetDlgItem(window, STATUS),
+                    format!("無法取得程式位置，請選擇目的地。{e}"),
+                ),
+            }
         }
         control(
             window,
@@ -578,9 +783,40 @@ fn open(restore: bool) -> Result<(), String> {
             } else {
                 "開始備份"
             },
-            button,
+            if restore {
+                button
+            } else {
+                WS_TABSTOP | BS_DEFPUSHBUTTON as u32
+            },
         )?;
         control(window, CANCEL, "BUTTON", "取消工作", button)?;
+        let body_font = UiFont::new(16, FW_NORMAL);
+        let heading_font = UiFont::new(27, FW_SEMIBOLD);
+        if !restore {
+            for id in [
+                SCOPE,
+                CAPTION,
+                PACKAGE,
+                BROWSE,
+                OUTPUT,
+                AUTO_CLOSE,
+                OPEN_FOLDER,
+                STATUS,
+                START,
+                CANCEL,
+            ] {
+                body_font.apply(window, id);
+            }
+            heading_font.apply(window, HEADING);
+            for id in [PACKAGE, OUTPUT] {
+                SendMessageW(
+                    GetDlgItem(window, id),
+                    EM_SETMARGINS,
+                    (EC_LEFTMARGIN | EC_RIGHTMARGIN) as usize,
+                    (8 << 16) | 8,
+                );
+            }
+        }
         layout(window);
         let mut app = App {
             window,
@@ -593,7 +829,14 @@ fn open(restore: bool) -> Result<(), String> {
             return Err("無法建立進度更新計時器。".into());
         }
         ShowWindow(window, SW_SHOW);
-        SetFocus(GetDlgItem(window, PACKAGE));
+        SetFocus(GetDlgItem(
+            window,
+            if !restore && IsWindowEnabled(GetDlgItem(window, START)) != 0 {
+                START
+            } else {
+                PACKAGE
+            },
+        ));
         let mut msg: MSG = zeroed();
         loop {
             let received = GetMessageW(&mut msg, null_mut(), 0, 0);

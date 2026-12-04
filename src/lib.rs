@@ -137,22 +137,16 @@ fn new_package(
     roots: &[(String, Result<PathBuf, String>)],
 ) -> Result<PathBuf, String> {
     transfer::check_root(destination)?;
-    // Check the actual run subdirectory, so a sibling of a source is usable.
     let key = timestamp();
-    for (_, source) in roots {
-        if let Ok(source) = source {
-            check_separate(source, &destination.join(format!("PC-Backup-{key}-000")))?;
-        }
-    }
-    fs::create_dir_all(destination).map_err(|e| format!("建立目的地失敗：{e}"))?;
     for seq in 0..1000 {
         let p = destination.join(format!("PC-Backup-{key}-{seq:03}"));
-        if seq > 0 {
-            for (_, source) in roots {
-                if let Ok(source) = source {
-                    check_separate(source, &p)?;
-                }
+        for (_, source) in roots {
+            if let Ok(source) = source {
+                transfer::check_backup_package(source, destination, &p)?;
             }
+        }
+        if seq == 0 {
+            fs::create_dir_all(destination).map_err(|e| format!("建立目的地失敗：{e}"))?;
         }
         match fs::create_dir(&p) {
             Ok(()) => return Ok(p),
@@ -225,9 +219,11 @@ fn run_backup(
             progress(format!("備份 {}/{}　{name}", i + 1, roots.len()));
             let mut last_saved = None::<Instant>;
             let result = match root {
-                Ok(source) => transfer(
+                Ok(source) => transfer::backup_transfer(
                     source,
-                    &package.join(&item.directory),
+                    destination,
+                    &package,
+                    Path::new(&item.directory),
                     cancel,
                     &mut |activity| {
                         if last_saved.is_none_or(|t| t.elapsed() >= Duration::from_secs(5)) {
@@ -298,19 +294,47 @@ pub fn backup_folders(
         .collect::<Vec<_>>();
     run_backup(destination, &roots, cancel, progress)
 }
+pub fn default_backup_destination() -> Result<PathBuf, String> {
+    let executable = std::env::current_exe().map_err(|e| format!("無法取得程式位置：{e}"))?;
+    executable
+        .parent()
+        .filter(|p| p.is_absolute())
+        .map(Path::to_path_buf)
+        .ok_or_else(|| "無法取得程式所在的資料夾，請選擇備份目的地。".to_owned())
+}
+
+pub struct BackupCompletion {
+    pub directory: PathBuf,
+    pub complete: bool,
+    pub message: String,
+}
+
+pub fn backup_outcome(
+    destination: &Path,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(String),
+) -> Result<BackupCompletion, String> {
+    platform::check_interactive_identity()?;
+    let p = run_backup(destination, &system_folders(), cancel, progress)?;
+    let m = read_manifest(&p)?;
+    let message = format!(
+        "備份{}　{}\r\n請見 backup-result.txt。可另行補放 drive_C、drive_D。",
+        status_zh(&m.status),
+        p.display()
+    );
+    Ok(BackupCompletion {
+        directory: p,
+        complete: m.status == "complete",
+        message,
+    })
+}
+
 pub fn backup(
     destination: &Path,
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(String),
 ) -> Result<String, String> {
-    platform::check_interactive_identity()?;
-    let p = run_backup(destination, &system_folders(), cancel, progress)?;
-    let m = read_manifest(&p)?;
-    Ok(format!(
-        "備份{}　{}\r\n請見 backup-result.txt。可另行補放 drive_C、drive_D。",
-        status_zh(&m.status),
-        p.display()
-    ))
+    backup_outcome(destination, cancel, progress).map(|result| result.message)
 }
 pub fn preview(package: &Path) -> Result<String, String> {
     platform::check_interactive_identity()?;
