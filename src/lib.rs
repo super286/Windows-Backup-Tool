@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tempfile::NamedTempFile;
-use transfer::{TransferReport, check_separate, transfer};
+use transfer::{TransferReport, check_separate};
 
 const MANIFEST: &str = "backup-manifest.json";
 const BACKUP_RESULT: &str = "backup-result.txt";
@@ -42,6 +42,9 @@ struct Folder {
 #[derive(Serialize, Deserialize)]
 struct Manifest {
     format_version: u32,
+    // Older SMB backups may have marked every copied file hidden.
+    #[serde(default)]
+    preserves_hidden_files: bool,
     computer: String,
     status: String,
     folders: Vec<Folder>,
@@ -199,6 +202,7 @@ fn run_backup(
             .map_err(|e| e.to_string())?;
         let mut m = Manifest {
             format_version: 1,
+            preserves_hidden_files: true,
             computer,
             bookmarks: Vec::new(),
             printers: None,
@@ -693,7 +697,13 @@ fn run_restore(
         {
             Some(Ok(p)) => {
                 progress(format!("還原 {name} → {}", p.display()));
-                let r = transfer(&package.join(&item.directory), p, cancel, progress);
+                let r = transfer::restore_transfer(
+                    &package.join(&item.directory),
+                    p,
+                    m.preserves_hidden_files,
+                    cancel,
+                    progress,
+                );
                 if record(name, p, r, Some((item.files, item.bytes))) {
                     destination_failed = true;
                     break;
@@ -879,6 +889,63 @@ mod backup_workflow_tests {
         let log = fs::read_to_string(log_path).unwrap();
         assert!(log.ends_with(&format!("\r\n{}\r\n", done.message)));
         log
+    }
+
+    #[test]
+    fn only_backups_that_record_hidden_files_restore_their_hidden_attribute() {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_HIDDEN;
+        let disk = tempfile::tempdir().unwrap();
+        let docs = disk.path().join("documents");
+        fs::create_dir(&docs).unwrap();
+        File::options()
+            .write(true)
+            .create_new(true)
+            .attributes(FILE_ATTRIBUTE_HIDDEN)
+            .open(docs.join("example.txt"))
+            .unwrap()
+            .write_all(b"example")
+            .unwrap();
+        let cancel = AtomicBool::new(false);
+        let done = run_backup(
+            &disk.path().join("backup"),
+            &[("documents".into(), Ok(docs))],
+            Ok(&[]),
+            None,
+            &cancel,
+            &mut |_| {},
+            &mut |_| {},
+        )
+        .unwrap();
+        let manifest = done.directory.join(MANIFEST);
+        let mut json: serde_json::Value =
+            serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+        assert_eq!(json["preserves_hidden_files"], true);
+        for (target, hidden) in [("new", true), ("legacy", false)] {
+            if !hidden {
+                json.as_object_mut()
+                    .unwrap()
+                    .remove("preserves_hidden_files");
+                fs::write(&manifest, serde_json::to_vec(&json).unwrap()).unwrap();
+            }
+            let restored = disk.path().join(target);
+            let summary = restore_folders(
+                &done.directory,
+                &[("documents".into(), restored.clone())],
+                None,
+                None,
+                &cancel,
+                &mut |_| {},
+            )
+            .unwrap();
+            assert!(summary.contains("本次選取項目：完成"));
+            let file = restored.join("example.txt");
+            assert_eq!(fs::read(&file).unwrap(), b"example");
+            assert_eq!(
+                fs::metadata(&file).unwrap().file_attributes() & FILE_ATTRIBUTE_HIDDEN != 0,
+                hidden
+            );
+        }
     }
 
     #[test]
