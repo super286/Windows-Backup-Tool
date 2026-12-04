@@ -9,7 +9,12 @@ use std::{
     time::Duration,
 };
 mod command;
+mod default;
+pub use default::{current_default_printer, preserve_default_printer};
 mod drivers;
+mod package;
+mod restore;
+pub use restore::{PrinterChoice, printer_choices, restore_selected};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PrinterBackup {
