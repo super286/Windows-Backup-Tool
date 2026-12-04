@@ -40,6 +40,7 @@ mod ui {
                     (SCOPE, "STATIC"),
                     (STATUS, "STATIC"),
                     (OPEN_FOLDER, "BUTTON"),
+                    (OPEN_MANUAL, "BUTTON"),
                     (AUTO_CLOSE, "BUTTON"),
                     (PROGRESS, "STATIC"),
                 ] {
@@ -88,25 +89,77 @@ mod ui {
             }
         }
 
-        fn inject_finished(
+        fn attach_job(
             app: &mut App,
-            result: Result<Finished, String>,
             cancel_requested: bool,
+        ) -> (
+            mpsc::Sender<PathBuf>,
+            mpsc::Sender<Result<Finished, String>>,
         ) {
             let (tx, rx) = mpsc::channel();
-            tx.send(result).unwrap();
+            let (ready_tx, ready) = mpsc::channel();
             app.job = Some(Job {
                 cancel: Arc::new(AtomicBool::new(cancel_requested)),
                 activity: Arc::new(Mutex::new(None)),
                 result: rx,
+                ready,
+                manual_directory: None,
                 preview: None,
                 name_settings: false,
                 started: Instant::now(),
                 last_activity: Instant::now(),
                 displayed_seconds: None,
             });
+            app.refresh();
+            (ready_tx, tx)
+        }
+
+        fn inject_finished(
+            app: &mut App,
+            result: Result<Finished, String>,
+            cancel_requested: bool,
+        ) {
+            let (_ready, tx) = attach_job(app, cancel_requested);
+            tx.send(result).unwrap();
             app.poll();
             assert!(app.job.is_none());
+        }
+
+        #[test]
+        fn manual_folder_opens_only_for_the_ready_active_run() {
+            let temp = tempfile::tempdir().unwrap();
+            let window = TestWindow::new();
+            let mut app = window.app();
+            app.text(PACKAGE, temp.path());
+            app.refresh();
+            assert!(!window.visible(OPEN_MANUAL) || !window.enabled(OPEN_MANUAL));
+
+            for (id, status) in [
+                ("first", BackupStatus::Partial),
+                ("second", BackupStatus::Complete),
+            ] {
+                let package = temp.path().join(id);
+                for folder in ["drive_C", "drive_D"] {
+                    std::fs::create_dir_all(package.join(folder)).unwrap();
+                }
+                let (ready, done) = attach_job(&mut app, false);
+                app.poll();
+                assert!(!window.visible(OPEN_MANUAL) || !window.enabled(OPEN_MANUAL));
+                assert!(app.job.as_ref().unwrap().manual_directory.is_none());
+                ready.send(package.clone()).unwrap();
+                app.poll();
+                assert!(window.visible(OPEN_MANUAL) && window.enabled(OPEN_MANUAL));
+                let job = app.job.as_ref().unwrap();
+                assert_eq!(job.manual_directory.as_ref(), Some(&package));
+                *job.activity.lock().unwrap() = Some("合成資料複製中".into());
+                app.poll();
+                assert_eq!(window.text(OUTPUT), "合成資料複製中");
+                assert!(window.visible(OPEN_MANUAL) && window.enabled(OPEN_MANUAL));
+                done.send(finished(&package, status)).unwrap();
+                app.poll();
+                assert!(app.job.is_none());
+                assert!(!window.visible(OPEN_MANUAL) || !window.enabled(OPEN_MANUAL));
+            }
         }
 
         fn finished(directory: &Path, status: BackupStatus) -> Result<Finished, String> {

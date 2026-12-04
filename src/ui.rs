@@ -29,6 +29,7 @@ const CANCEL: i32 = 303;
 const OPEN_FOLDER: i32 = 304;
 const AUTO_CLOSE: i32 = 305;
 const FINISH: i32 = 306;
+const OPEN_MANUAL: i32 = 307;
 const OUTPUT: i32 = 401;
 const STATUS: i32 = 402;
 const CAPTION: i32 = 501;
@@ -127,6 +128,26 @@ fn dialog(window: HWND, title: &str, text: &str, style: u32) -> i32 {
     unsafe { MessageBoxW(window, wide(text).as_ptr(), wide(title).as_ptr(), style) }
 }
 
+fn open_backup_folder(window: HWND, path: &Path) -> Result<(), String> {
+    let code = unsafe {
+        ShellExecuteW(
+            window,
+            wide("open").as_ptr(),
+            wide(path).as_ptr(),
+            null(),
+            null(),
+            SW_SHOWNORMAL,
+        )
+    } as isize;
+    if code <= 32 {
+        return Err(format!(
+            "無法開啟備份資料夾（Windows 代碼 {code}）：{}",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
 fn browse_folder(window: HWND, label: &str) -> Option<PathBuf> {
     unsafe {
         let title = wide(label);
@@ -208,8 +229,9 @@ fn layout(window: HWND) {
             move_to(BROWSE, w - 104, 87, 84, 32);
             move_to(OUTPUT, 20, 133, w - 40, (h - 268).max(65));
             move_to(PROGRESS, 20, h - 125, w - 40, 8);
-            move_to(AUTO_CLOSE, 20, h - 106, w - 40, 24);
-            move_to(OPEN_FOLDER, 20, h - 79, w - 40, 24);
+            move_to(AUTO_CLOSE, 20, h - 106, w - 204, 24);
+            move_to(OPEN_FOLDER, 20, h - 79, w - 204, 24);
+            move_to(OPEN_MANUAL, w - 172, h - 87, 152, 32);
             move_to(STATUS, 20, h - 41, (w - 298).max(145), 25);
             move_to(CANCEL, w - 258, h - 49, 108, 34);
             let finish = GetDlgItem(window, FINISH);
@@ -270,6 +292,7 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, w: WPARAM, l: LPAR
                             | START
                             | CANCEL
                             | FINISH
+                            | OPEN_MANUAL
                             | KEEP_NAME
                             | NAME_SETTINGS
                     ) || FOLDERS.iter().any(|(ctrl, _, _)| *ctrl == id))
@@ -330,6 +353,8 @@ enum Finished {
 }
 
 struct Job {
+    ready: mpsc::Receiver<PathBuf>,
+    manual_directory: Option<PathBuf>,
     cancel: Arc<AtomicBool>,
     activity: Arc<Mutex<Option<String>>>,
     result: mpsc::Receiver<Result<Finished, String>>,
@@ -412,7 +437,17 @@ impl App {
                 .is_some_and(|j| j.preview.is_none() && !j.cancel.load(Ordering::Relaxed)),
         );
         if !self.restore {
+            self.enable(
+                OPEN_MANUAL,
+                self.job
+                    .as_ref()
+                    .is_some_and(|j| j.manual_directory.is_some()),
+            );
             unsafe {
+                ShowWindow(
+                    GetDlgItem(self.window, OPEN_MANUAL),
+                    if idle { SW_HIDE } else { SW_SHOWNA },
+                );
                 ShowWindow(
                     GetDlgItem(self.window, CANCEL),
                     if idle { SW_HIDE } else { SW_SHOWNA },
@@ -448,6 +483,7 @@ impl App {
         let token = Arc::clone(&cancel);
         let updates = Arc::clone(&activity);
         let (send, result) = mpsc::channel();
+        let (notify_ready, ready) = mpsc::channel();
         let preview = match &operation {
             Operation::Preview(p) => Some(p.clone()),
             _ => None,
@@ -471,9 +507,15 @@ impl App {
                     Operation::Preview(p) => {
                         pc_transfer::preview_options(&p).map(Finished::Preview)
                     }
-                    Operation::Backup(p) => {
-                        pc_transfer::backup_outcome(&p, &token, &mut progress).map(Finished::Backup)
-                    }
+                    Operation::Backup(p) => pc_transfer::backup_outcome_with_ready(
+                        &p,
+                        &token,
+                        &mut progress,
+                        &mut |directory| {
+                            let _ = notify_ready.send(directory.to_path_buf());
+                        },
+                    )
+                    .map(Finished::Backup),
                     Operation::Restore {
                         package,
                         c,
@@ -501,7 +543,7 @@ impl App {
         if !self.restore {
             self.backup_end = None;
             self.text(HEADING, "正在備份");
-            self.text(SCOPE, "備份進行中，請等候下方結果。");
+            self.text(SCOPE, "正在準備本次備份與人工補件目錄…");
             self.text(START, "開始備份");
             unsafe {
                 ShowWindow(GetDlgItem(self.window, FINISH), SW_HIDE);
@@ -517,6 +559,8 @@ impl App {
             },
         );
         self.job = Some(Job {
+            ready,
+            manual_directory: None,
             cancel,
             activity,
             result,
@@ -547,6 +591,16 @@ impl App {
         layout(self.window);
     }
     fn poll(&mut self) {
+        if let Some(job) = self.job.as_mut()
+            && let Ok(directory) = job.ready.try_recv()
+        {
+            job.manual_directory = Some(directory);
+            self.text(
+                SCOPE,
+                "drive_C、drive_D 已就緒。按「開啟補件目錄」即可同時手工複製檔案。",
+            );
+            self.enable(OPEN_MANUAL, true);
+        }
         let Some(job) = self.job.as_mut() else {
             return;
         };
@@ -567,7 +621,10 @@ impl App {
                     use pc_transfer::BackupStatus::*;
                     let title = done.status.heading();
                     let (end, instruction) = match done.status {
-                        Complete => (BackupEnd::Complete, "本次備份已完成，可以關閉視窗。"),
+                        Complete => (
+                            BackupEnd::Complete,
+                            "自動備份已完成，可以關閉視窗。若仍在手工複製，請等複製完成後再移走備份。",
+                        ),
                         Partial => (
                             BackupEnd::Retryable,
                             "已備份的資料已保留。請先核對下方缺漏，必要時再重試。",
@@ -584,25 +641,12 @@ impl App {
                             == BST_CHECKED as isize
                     };
                     let mut open_failed = false;
-                    if checked(OPEN_FOLDER) {
-                        let code = unsafe {
-                            ShellExecuteW(
-                                self.window,
-                                wide("open").as_ptr(),
-                                wide(&done.directory).as_ptr(),
-                                null(),
-                                null(),
-                                SW_SHOWNORMAL,
-                            )
-                        } as isize;
-                        if code <= 32 {
-                            use std::fmt::Write;
-                            let _ = write!(
-                                detail,
-                                "\r\n無法開啟本次備份資料夾（Windows 代碼 {code}）。"
-                            );
-                            open_failed = true;
-                        }
+                    if checked(OPEN_FOLDER)
+                        && let Err(error) = open_backup_folder(self.window, &done.directory)
+                    {
+                        detail.push_str("\r\n");
+                        detail.push_str(&error);
+                        open_failed = true;
                     }
                     if checked(AUTO_CLOSE) && done.complete && !open_failed {
                         unsafe {
@@ -709,9 +753,14 @@ impl App {
             }
             return;
         }
-        if self.job.is_some() {
+        if let Some(job) = self.job.as_ref() {
             if id as i32 == CANCEL {
                 self.cancel();
+            } else if id as i32 == OPEN_MANUAL
+                && let Some(path) = job.manual_directory.as_deref()
+                && let Err(error) = open_backup_folder(self.window, path)
+            {
+                dialog(self.window, "開啟補件目錄", &error, MB_ICONWARNING);
             }
             return;
         }
@@ -936,7 +985,7 @@ fn open(restore: bool) -> Result<(), String> {
                 window,
                 SCOPE,
                 "STATIC",
-                "先匯出 Chrome、Edge 書籤，再備份個人資料。人工補件請放入 drive_C、drive_D。",
+                "開始後會先建立 drive_C、drive_D，可在書籤及個人檔案備份期間同步補件。",
                 0,
             )?;
         }
@@ -1012,6 +1061,8 @@ fn open(restore: bool) -> Result<(), String> {
         } else {
             control(window, FINISH, "BUTTON", "關閉", button)?;
             ShowWindow(GetDlgItem(window, FINISH), SW_HIDE);
+            control(window, OPEN_MANUAL, "BUTTON", "開啟補件目錄", button)?;
+            ShowWindow(GetDlgItem(window, OPEN_MANUAL), SW_HIDE);
             control(window, PROGRESS, "msctls_progress32", "", PBS_MARQUEE)?;
             ShowWindow(GetDlgItem(window, PROGRESS), SW_HIDE);
             let check = WS_TABSTOP | BS_AUTOCHECKBOX as u32;
@@ -1100,6 +1151,7 @@ fn open(restore: bool) -> Result<(), String> {
                 START,
                 CANCEL,
                 FINISH,
+                OPEN_MANUAL,
             ] {
                 body_font.apply(window, id);
             }
