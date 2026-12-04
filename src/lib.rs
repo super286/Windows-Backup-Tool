@@ -17,6 +17,7 @@ use tempfile::NamedTempFile;
 use transfer::{TransferReport, check_separate, transfer};
 
 const MANIFEST: &str = "backup-manifest.json";
+const BACKUP_RESULT: &str = "backup-result.txt";
 const IDS: &[(&str, &str)] = &[
     ("desktop", "桌面"),
     ("documents", "文件"),
@@ -167,7 +168,7 @@ fn run_backup(
     browser_roots: Result<&[(String, PathBuf)], String>,
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(String),
-) -> Result<PathBuf, String> {
+) -> Result<BackupCompletion, String> {
     check_ids(roots)?;
     let roots = roots
         .iter()
@@ -181,7 +182,7 @@ fn run_backup(
         .collect::<Vec<_>>();
     let computer = platform::computer_name().unwrap_or_else(|_| "PC".into());
     let package = new_package(destination, &roots, &computer)?;
-    let action = || -> Result<(), String> {
+    let action = || -> Result<BackupCompletion, String> {
         let mut m = Manifest {
             format_version: 1,
             computer,
@@ -217,7 +218,7 @@ fn run_backup(
             platform::machine_summary(),
         )
         .map_err(ioerr)?;
-        let mut log = File::create(package.join("backup-result.txt")).map_err(ioerr)?;
+        let mut log = File::create(package.join(BACKUP_RESULT)).map_err(ioerr)?;
         m.bookmarks = match browser_roots {
             Ok(browsers) => bookmarks::export_bookmarks(&package, browsers, cancel, progress),
             Err(error) => ["Chrome", "Edge"]
@@ -238,8 +239,10 @@ fn run_backup(
         }
         log.flush().map_err(ioerr)?;
         write_manifest(&package, &m)?;
+        let mut skipped_by_cancel = false;
         for (i, (_, root)) in roots.iter().enumerate() {
             if cancel.load(Ordering::Relaxed) {
+                skipped_by_cancel = true;
                 break;
             }
             let item = &mut m.folders[i];
@@ -288,6 +291,9 @@ fn run_backup(
                 item.bytes
             )
             .map_err(ioerr)?;
+            for link in result.skipped_document_links {
+                writeln!(log, "  已略過 Windows 文件相容性連結：{link}").map_err(ioerr)?;
+            }
             for error in result.errors {
                 writeln!(log, "  {error}").map_err(ioerr)?
             }
@@ -297,22 +303,27 @@ fn run_backup(
                 break;
             }
         }
-        m.status = if cancel.load(Ordering::Relaxed) {
+        m.status = if skipped_by_cancel
+            || m.folders.iter().any(|x| x.status == "cancelled")
+            || m.bookmarks.iter().any(|b| b.status == "cancelled")
+        {
             "cancelled"
         } else if m.folders.iter().all(|x| x.status == "complete")
-            && m.bookmarks
-                .iter()
-                .all(|b| matches!(b.status.as_str(), "complete" | "empty" | "absent"))
+            && m.bookmarks.iter().all(bookmark_completed)
         {
             "complete"
         } else {
             "partial"
         }
         .into();
-        write_manifest(&package, &m)
+        // Publish the final manifest before the log can announce its outcome.
+        write_manifest(&package, &m)?;
+        let completion = backup_completion(&package, &read_manifest(&package)?)?;
+        write!(log, "\r\n{}\r\n", completion.message).map_err(ioerr)?;
+        log.sync_all().map_err(ioerr)?;
+        Ok(completion)
     };
-    action().map_err(|e| format!("{}\n備份位置：{}", e, package.display()))?;
-    Ok(package)
+    action().map_err(|e| format!("{}\n備份位置：{}", e, package.display()))
 }
 pub fn backup_folders(
     destination: &Path,
@@ -324,7 +335,11 @@ pub fn backup_folders(
         .iter()
         .map(|(id, p)| (id.clone(), Ok(p.clone())))
         .collect::<Vec<_>>();
-    run_backup(destination, &roots, Ok(&[]), cancel, progress)
+    run_backup(destination, &roots, Ok(&[]), cancel, progress).map(|result| result.directory)
+}
+
+fn bookmark_completed(item: &bookmarks::BookmarkExport) -> bool {
+    matches!(item.status.as_str(), "complete" | "empty" | "absent")
 }
 
 fn bookmark_summary(item: &bookmarks::BookmarkExport) -> String {
@@ -360,10 +375,86 @@ pub fn default_backup_destination() -> Result<PathBuf, String> {
         .ok_or_else(|| "無法取得程式所在的資料夾，請選擇備份目的地。".to_owned())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BackupStatus {
+    Complete,
+    Partial,
+    Cancelled,
+}
+
+impl BackupStatus {
+    pub fn heading(self) -> &'static str {
+        match self {
+            Self::Complete => "備份完成",
+            Self::Partial => "備份已結束，部分項目未完成",
+            Self::Cancelled => "備份已取消",
+        }
+    }
+}
+
 pub struct BackupCompletion {
     pub directory: PathBuf,
+    pub status: BackupStatus,
     pub complete: bool,
     pub message: String,
+}
+
+fn backup_completion(package: &Path, m: &Manifest) -> Result<BackupCompletion, String> {
+    let status = match m.status.as_str() {
+        "complete" => BackupStatus::Complete,
+        "partial" => BackupStatus::Partial,
+        "cancelled" => BackupStatus::Cancelled,
+        _ => return Err("備份清單尚未記錄最終狀態".into()),
+    };
+    let absolute =
+        std::path::absolute(package).map_err(|e| format!("無法取得備份資料夾的完整路徑：{e}"))?;
+    let incomplete = m
+        .folders
+        .iter()
+        .filter(|item| item.status != "complete")
+        .collect::<Vec<_>>();
+    let bookmark_issues = m
+        .bookmarks
+        .iter()
+        .filter(|b| !bookmark_completed(b))
+        .count();
+    let mut message = format!(
+        "{}\r\n未完成的資料夾：{} 個（共 {} 個）",
+        status.heading(),
+        incomplete.len(),
+        m.folders.len()
+    );
+    for item in incomplete {
+        let name = label(&item.id)?;
+        let state = if item.status == "pending" {
+            "未執行"
+        } else {
+            status_zh(&item.status)
+        };
+        write!(
+            message,
+            "\r\n  {name}：{state}，已備份 {} 個檔案，{} 筆例外",
+            item.files, item.exceptions
+        )
+        .unwrap();
+    }
+    write!(message, "\r\n書籤問題：{bookmark_issues} 項").unwrap();
+    for b in &m.bookmarks {
+        write!(message, "\r\n  {}", bookmark_summary(b)).unwrap();
+    }
+    write!(
+        message,
+        "\r\n備份資料夾：{}\r\n結果紀錄：{}\r\n可另行補放 drive_C、drive_D。",
+        absolute.display(),
+        absolute.join(BACKUP_RESULT).display()
+    )
+    .unwrap();
+    Ok(BackupCompletion {
+        directory: package.to_path_buf(),
+        status,
+        complete: status == BackupStatus::Complete,
+        message,
+    })
 }
 
 pub fn backup_outcome(
@@ -378,28 +469,13 @@ pub fn backup_outcome(
             ("Edge".into(), p.join("Microsoft/Edge/User Data")),
         ]
     });
-    let p = run_backup(
+    run_backup(
         destination,
         &system_folders(),
         browsers.as_deref().map_err(Clone::clone),
         cancel,
         progress,
-    )?;
-    let m = read_manifest(&p)?;
-    let mut message = format!(
-        "備份{}　{}\r\n請見 backup-result.txt。可另行補放 drive_C、drive_D。",
-        status_zh(&m.status),
-        p.display()
-    );
-    for b in &m.bookmarks {
-        message.push_str("\r\n");
-        message.push_str(&bookmark_summary(b));
-    }
-    Ok(BackupCompletion {
-        directory: p,
-        complete: m.status == "complete",
-        message,
-    })
+    )
 }
 
 pub fn backup(
@@ -714,6 +790,125 @@ fn restore_system(
 mod backup_workflow_tests {
     use super::*;
 
+    fn assert_backup_ending(
+        done: &BackupCompletion,
+        status: BackupStatus,
+        heading: &str,
+    ) -> String {
+        assert_eq!(done.status, status);
+        assert_eq!(done.complete, status == BackupStatus::Complete);
+        assert_eq!(done.message.lines().next(), Some(heading));
+        let log_path = done.directory.join(BACKUP_RESULT);
+        assert!(done.directory.is_absolute());
+        assert!(
+            done.message
+                .contains(&format!("備份資料夾：{}", done.directory.display()))
+        );
+        assert!(
+            done.message
+                .contains(&format!("結果紀錄：{}", log_path.display()))
+        );
+        let log = fs::read_to_string(log_path).unwrap();
+        assert!(log.ends_with(&format!("\r\n{}\r\n", done.message)));
+        log
+    }
+
+    #[test]
+    fn completed_backup_reports_the_committed_outcome() {
+        let tmp = tempfile::tempdir().unwrap();
+        let documents = tmp.path().join("documents");
+        fs::create_dir(&documents).unwrap();
+        fs::write(documents.join("note"), b"complete").unwrap();
+        let done = run_backup(
+            &tmp.path().join("out"),
+            &[("documents".into(), Ok(documents))],
+            Ok(&[]),
+            &AtomicBool::new(false),
+            &mut |_| {},
+        )
+        .unwrap();
+
+        assert_eq!(read_manifest(&done.directory).unwrap().status, "complete");
+        let log = assert_backup_ending(&done, BackupStatus::Complete, "備份完成");
+        assert!(log.contains("文件　完成　1 個檔案"));
+        assert!(done.message.contains("未完成的資料夾：0 個（共 1 個）"));
+        assert!(done.message.contains("書籤問題：0 項"));
+    }
+
+    #[test]
+    fn late_cancel_does_not_reclassify_a_folder_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cancel = AtomicBool::new(false);
+        let done = run_backup(
+            &tmp.path().join("out"),
+            &[("documents".into(), Err("來源無法讀取".into()))],
+            Ok(&[]),
+            &cancel,
+            &mut |event| {
+                if event.starts_with("備份 1/1") {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+            },
+        )
+        .unwrap();
+
+        assert!(cancel.load(Ordering::Relaxed));
+        assert_eq!(read_manifest(&done.directory).unwrap().status, "partial");
+        let log = assert_backup_ending(&done, BackupStatus::Partial, "備份已結束，部分項目未完成");
+        assert!(log.contains("來源無法讀取"));
+        assert!(done.message.contains("未完成的資料夾：1 個（共 1 個）"));
+        assert!(
+            done.message
+                .contains("文件：有缺漏，已備份 0 個檔案，1 筆例外")
+        );
+    }
+
+    #[test]
+    fn cancelled_backup_lists_unstarted_folders_and_cancelled_bookmarks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let done = run_backup(
+            &tmp.path().join("out"),
+            &[
+                ("documents".into(), Ok(tmp.path().join("documents"))),
+                ("desktop".into(), Ok(tmp.path().join("desktop"))),
+            ],
+            Ok(&[("Chrome".into(), tmp.path().join("chrome"))]),
+            &AtomicBool::new(true),
+            &mut |_| {},
+        )
+        .unwrap();
+
+        let m = read_manifest(&done.directory).unwrap();
+        assert_eq!(m.status, "cancelled");
+        assert!(m.folders.iter().all(|item| item.status == "pending"));
+        assert_backup_ending(&done, BackupStatus::Cancelled, "備份已取消");
+        assert!(done.message.contains("未完成的資料夾：2 個（共 2 個）"));
+        assert!(done.message.contains("文件：未執行"));
+        assert!(done.message.contains("桌面：未執行"));
+        assert!(done.message.contains("書籤問題：1 項"));
+        assert!(done.message.contains("Chrome 書籤：已取消"));
+    }
+
+    #[test]
+    fn result_log_creation_failure_remains_an_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let destination = tmp.path().join("out");
+        let result = run_backup(
+            &destination,
+            &[("documents".into(), Ok(tmp.path().join("documents")))],
+            Ok(&[]),
+            &AtomicBool::new(false),
+            &mut |_| {
+                let package = fs::read_dir(&destination).unwrap().next().unwrap().unwrap();
+                fs::create_dir(package.path().join(BACKUP_RESULT)).unwrap();
+            },
+        );
+
+        assert!(result.is_err());
+        let package = fs::read_dir(destination).unwrap().next().unwrap().unwrap();
+        assert_eq!(read_manifest(&package.path()).unwrap().status, "running");
+    }
+
     #[test]
     fn concurrent_runs_from_one_host_create_distinct_directories() {
         use std::collections::HashSet;
@@ -776,7 +971,7 @@ mod backup_workflow_tests {
         ];
         let local = [("documents".into(), Ok(documents))];
         let mut checkpoint = false;
-        let p = run_backup(
+        let done = run_backup(
             &tmp.path().join("out"),
             &local,
             Ok(&browsers),
@@ -802,17 +997,21 @@ mod backup_workflow_tests {
             checkpoint,
             "bookmarks must already be saved when file copying starts"
         );
+        let p = &done.directory;
         assert_eq!(
             fs::read(p.join("Data/documents/note")).unwrap(),
             b"documents continue"
         );
-        let m = read_manifest(&p).unwrap();
+        let m = read_manifest(p).unwrap();
         assert_eq!(m.status, "partial");
         assert!(
             m.bookmarks.iter().any(|b| b.profile_dir == "Profile 2"
                 && matches!(b.status.as_str(), "failed" | "partial"))
         );
-        let log = fs::read_to_string(p.join("backup-result.txt")).unwrap();
+        let log = assert_backup_ending(&done, BackupStatus::Partial, "備份已結束，部分項目未完成");
+        assert!(done.message.contains("未完成的資料夾：0 個（共 1 個）"));
+        assert!(done.message.contains("書籤問題：1 項"));
+        assert!(done.message.contains("Chrome／其他 書籤："));
         assert!(log.contains("已匯出 1 筆"));
         assert!(log.contains("未能匯出") || log.contains("部分匯出"));
     }

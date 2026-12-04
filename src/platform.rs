@@ -26,8 +26,8 @@ use windows_sys::Win32::{
     },
     UI::Shell::{
         FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_Favorites,
-        FOLDERID_LocalAppData, FOLDERID_Pictures, FOLDERID_Videos, KF_FLAG_DONT_VERIFY,
-        SHGetKnownFolderPath,
+        FOLDERID_LocalAppData, FOLDERID_Music, FOLDERID_Pictures, FOLDERID_Videos,
+        KF_FLAG_DONT_VERIFY, SHGetKnownFolderPath,
     },
     UI::WindowsAndMessaging::{GetShellWindow, GetWindowThreadProcessId},
 };
@@ -129,6 +129,7 @@ pub fn known_folder(id: &str) -> Result<PathBuf, String> {
         "desktop" => FOLDERID_Desktop,
         "documents" => FOLDERID_Documents,
         "downloads" => FOLDERID_Downloads,
+        "music" => FOLDERID_Music,
         "pictures" => FOLDERID_Pictures,
         "videos" => FOLDERID_Videos,
         "favorites" => FOLDERID_Favorites,

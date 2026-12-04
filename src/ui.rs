@@ -28,6 +28,7 @@ const START: i32 = 302;
 const CANCEL: i32 = 303;
 const OPEN_FOLDER: i32 = 304;
 const AUTO_CLOSE: i32 = 305;
+const FINISH: i32 = 306;
 const OUTPUT: i32 = 401;
 const STATUS: i32 = 402;
 const CAPTION: i32 = 501;
@@ -211,7 +212,16 @@ fn layout(window: HWND) {
             move_to(OPEN_FOLDER, 20, h - 79, w - 40, 24);
             move_to(STATUS, 20, h - 41, (w - 298).max(145), 25);
             move_to(CANCEL, w - 258, h - 49, 108, 34);
-            move_to(START, w - 140, h - 49, 120, 34);
+            let finish = GetDlgItem(window, FINISH);
+            let reviewing = GetWindowLongW(finish, GWL_STYLE) as u32 & WS_VISIBLE != 0;
+            move_to(
+                START,
+                if reviewing { w - 268 } else { w - 140 },
+                h - 49,
+                120,
+                34,
+            );
+            move_to(FINISH, w - 140, h - 49, 120, 34);
             return;
         }
         move_to(CAPTION, 16, 14, w - 32, 22);
@@ -259,6 +269,7 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, w: WPARAM, l: LPAR
                             | PREVIEW
                             | START
                             | CANCEL
+                            | FINISH
                             | KEEP_NAME
                             | NAME_SETTINGS
                     ) || FOLDERS.iter().any(|(ctrl, _, _)| *ctrl == id))
@@ -329,12 +340,19 @@ struct Job {
     displayed_seconds: Option<u64>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BackupEnd {
+    Complete,
+    Retryable,
+}
+
 struct App {
     window: HWND,
     restore: bool,
     previewed: Option<PathBuf>,
     available: Vec<String>,
     job: Option<Job>,
+    backup_end: Option<BackupEnd>,
 }
 
 impl App {
@@ -363,7 +381,7 @@ impl App {
             OPEN_FOLDER,
             AUTO_CLOSE,
         ] {
-            self.enable(id, idle);
+            self.enable(id, idle && self.backup_end != Some(BackupEnd::Complete));
         }
         let path = edit_path(self.window, PACKAGE);
         self.enable(PREVIEW, idle && path.is_some());
@@ -384,7 +402,7 @@ impl App {
                         .iter()
                         .any(|id| edit_path(self.window, *id).is_some()))
         } else {
-            path.is_some()
+            path.is_some() && self.backup_end != Some(BackupEnd::Complete)
         };
         self.enable(START, idle && can_start);
         self.enable(
@@ -480,6 +498,16 @@ impl App {
             return;
         }
         let now = Instant::now();
+        if !self.restore {
+            self.backup_end = None;
+            self.text(HEADING, "正在備份");
+            self.text(SCOPE, "備份進行中，請等候下方結果。");
+            self.text(START, "開始備份");
+            unsafe {
+                ShowWindow(GetDlgItem(self.window, FINISH), SW_HIDE);
+            }
+            layout(self.window);
+        }
         self.text(
             OUTPUT,
             if preview.is_some() {
@@ -501,6 +529,23 @@ impl App {
         self.refresh();
         self.poll();
     }
+    fn show_backup_end(&mut self, end: BackupEnd, title: &str, instruction: &str) {
+        self.backup_end = Some(end);
+        self.text(HEADING, title);
+        self.text(SCOPE, instruction);
+        let retry = end == BackupEnd::Retryable;
+        self.text(START, "重試備份…");
+        unsafe {
+            ShowWindow(
+                GetDlgItem(self.window, START),
+                if retry { SW_SHOWNA } else { SW_HIDE },
+            );
+            let finish = GetDlgItem(self.window, FINISH);
+            ShowWindow(finish, SW_SHOWNA);
+            SetFocus(finish);
+        }
+        layout(self.window);
+    }
     fn poll(&mut self) {
         let Some(job) = self.job.as_mut() else {
             return;
@@ -519,6 +564,20 @@ impl App {
             self.job = None;
             let (status, detail) = match result {
                 Ok(Finished::Backup(done)) => {
+                    use pc_transfer::BackupStatus::*;
+                    let title = done.status.heading();
+                    let (end, instruction) = match done.status {
+                        Complete => (BackupEnd::Complete, "本次備份已完成，可以關閉視窗。"),
+                        Partial => (
+                            BackupEnd::Retryable,
+                            "已備份的資料已保留。請先核對下方缺漏，必要時再重試。",
+                        ),
+                        Cancelled => (
+                            BackupEnd::Retryable,
+                            "本次作業已停止。可查看已備份的項目，或選擇重試。",
+                        ),
+                    };
+                    self.show_backup_end(end, title, instruction);
                     let mut detail = done.message;
                     let checked = |id| unsafe {
                         SendMessageW(GetDlgItem(self.window, id), BM_GETCHECK, 0, 0)
@@ -550,14 +609,7 @@ impl App {
                             PostMessageW(self.window, WM_CLOSE, 0, 0);
                         }
                     }
-                    (
-                        if done.complete {
-                            "備份完成"
-                        } else {
-                            "請查看本次備份的未完成項目。"
-                        },
-                        detail,
-                    )
+                    (title, detail)
                 }
                 Ok(Finished::Preview(details)) => {
                     self.previewed = preview;
@@ -591,6 +643,14 @@ impl App {
                 }
                 Err(detail) if name_settings => {
                     ("無法完成", format!("{detail}\r\nWindows 名稱設定未開啟。"))
+                }
+                Err(detail) if !self.restore => {
+                    self.show_backup_end(
+                        BackupEnd::Retryable,
+                        "備份失敗",
+                        "請查看下方原因，排除問題後可重試。",
+                    );
+                    ("備份失敗", detail)
                 }
                 Err(detail) => ("無法完成", detail),
             };
@@ -656,6 +716,17 @@ impl App {
             return;
         }
         let id = id as i32;
+        if !self.restore {
+            if id == FINISH && self.backup_end.is_some() {
+                unsafe {
+                    DestroyWindow(self.window);
+                }
+                return;
+            }
+            if self.backup_end == Some(BackupEnd::Complete) {
+                return;
+            }
+        }
         let path = edit_path(self.window, PACKAGE);
         match id {
             PACKAGE => {
@@ -769,6 +840,16 @@ impl App {
                         });
                     }
                 } else {
+                    if self.backup_end == Some(BackupEnd::Retryable)
+                        && dialog(
+                            self.window,
+                            "確認重試備份",
+                            "要重新執行一次完整備份嗎？程式會建立新的備份資料夾，保留上一次的結果。",
+                            MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION,
+                        ) != IDYES
+                    {
+                        return;
+                    }
                     self.start(Operation::Backup(p));
                 }
             }
@@ -929,6 +1010,8 @@ fn open(restore: bool) -> Result<(), String> {
         if restore {
             control(window, PREVIEW, "BUTTON", "預覽備份內容", button)?;
         } else {
+            control(window, FINISH, "BUTTON", "關閉", button)?;
+            ShowWindow(GetDlgItem(window, FINISH), SW_HIDE);
             control(window, PROGRESS, "msctls_progress32", "", PBS_MARQUEE)?;
             ShowWindow(GetDlgItem(window, PROGRESS), SW_HIDE);
             let check = WS_TABSTOP | BS_AUTOCHECKBOX as u32;
@@ -1016,6 +1099,7 @@ fn open(restore: bool) -> Result<(), String> {
                 STATUS,
                 START,
                 CANCEL,
+                FINISH,
             ] {
                 body_font.apply(window, id);
             }
@@ -1036,6 +1120,7 @@ fn open(restore: bool) -> Result<(), String> {
             previewed: None,
             available: Vec::new(),
             job: None,
+            backup_end: None,
         };
         app.refresh();
         if SetTimer(window, 1, 200, None) == 0 {
