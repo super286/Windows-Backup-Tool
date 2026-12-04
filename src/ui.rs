@@ -1,0 +1,639 @@
+use std::ffi::{OsStr, OsString};
+use std::mem::zeroed;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::path::{Path, PathBuf};
+use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Instant;
+use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::System::{Com::*, LibraryLoader::GetModuleHandleW};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
+use windows_sys::Win32::UI::Shell::*;
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+const PACKAGE: i32 = 101;
+const MANUAL_C: i32 = 102;
+const MANUAL_D: i32 = 103;
+const BROWSE: i32 = 201;
+const BROWSE_C: i32 = 202;
+const BROWSE_D: i32 = 203;
+const PREVIEW: i32 = 301;
+const START: i32 = 302;
+const CANCEL: i32 = 303;
+const OUTPUT: i32 = 401;
+const STATUS: i32 = 402;
+const CAPTION: i32 = 501;
+const C_LABEL: i32 = 502;
+const D_LABEL: i32 = 503;
+const ACTION: u32 = WM_APP + 1;
+const CLOSE_REQUEST: usize = 0xffff;
+
+fn wide(value: impl AsRef<OsStr>) -> Vec<u16> {
+    value.as_ref().encode_wide().chain(Some(0)).collect()
+}
+
+fn set_text(window: HWND, value: impl AsRef<OsStr>) {
+    unsafe { SetWindowTextW(window, wide(value).as_ptr()) };
+}
+
+fn edit_path(window: HWND, id: i32) -> Option<PathBuf> {
+    unsafe {
+        let edit = GetDlgItem(window, id);
+        let mut buf = vec![0; GetWindowTextLengthW(edit) as usize + 1];
+        let len = GetWindowTextW(edit, buf.as_mut_ptr(), buf.len() as i32);
+        (len > 0).then(|| PathBuf::from(OsString::from_wide(&buf[..len as usize])))
+    }
+}
+
+fn display_text(output: &str) -> String {
+    output.replace("\r\n", "\n").replace('\n', "\r\n")
+}
+
+fn dialog(window: HWND, title: &str, text: &str, style: u32) -> i32 {
+    unsafe { MessageBoxW(window, wide(text).as_ptr(), wide(title).as_ptr(), style) }
+}
+
+fn browse_folder(window: HWND, label: &str) -> Option<PathBuf> {
+    unsafe {
+        let title = wide(label);
+        let options = BROWSEINFOW {
+            hwndOwner: window,
+            lpszTitle: title.as_ptr(),
+            ulFlags: BIF_NEWDIALOGSTYLE | BIF_RETURNONLYFSDIRS | BIF_EDITBOX,
+            ..zeroed()
+        };
+        let item = SHBrowseForFolderW(&options);
+        if item.is_null() {
+            return None;
+        }
+        let mut buf = vec![0u16; 32768];
+        let ok = SHGetPathFromIDListEx(item, buf.as_mut_ptr(), buf.len() as u32, GPFIDL_DEFAULT);
+        CoTaskMemFree(item.cast());
+        if ok == 0 {
+            dialog(
+                window,
+                "選擇資料夾",
+                "請選擇可存取的檔案系統資料夾。",
+                MB_ICONWARNING,
+            );
+            return None;
+        }
+        let len = buf.iter().position(|v| *v == 0)?;
+        Some(PathBuf::from(OsString::from_wide(&buf[..len])))
+    }
+}
+
+fn control(window: HWND, id: i32, kind: &str, name: &str, styles: u32) -> Result<(), String> {
+    unsafe {
+        let edit = kind == "EDIT";
+        let child = CreateWindowExW(
+            if edit { WS_EX_CLIENTEDGE } else { 0 },
+            wide(kind).as_ptr(),
+            wide(name).as_ptr(),
+            WS_CHILD | WS_VISIBLE | styles,
+            0,
+            0,
+            1,
+            1,
+            window,
+            id as usize as HMENU,
+            GetModuleHandleW(null()),
+            null(),
+        );
+        if child.is_null() {
+            return Err(format!("建立控制項失敗，代碼 {}", GetLastError()));
+        }
+        SendMessageW(
+            child,
+            WM_SETFONT,
+            GetStockObject(DEFAULT_GUI_FONT) as usize,
+            1,
+        );
+        Ok(())
+    }
+}
+
+fn layout(window: HWND) {
+    unsafe {
+        let mut rect: RECT = zeroed();
+        GetClientRect(window, &mut rect);
+        let w = rect.right;
+        let h = rect.bottom;
+        let restore = !GetDlgItem(window, MANUAL_C).is_null();
+        let move_to = |id, x, y, width, height| {
+            let child = GetDlgItem(window, id);
+            if !child.is_null() {
+                MoveWindow(child, x, y, width, height, 1);
+            }
+        };
+        move_to(CAPTION, 16, 14, w - 32, 22);
+        move_to(PACKAGE, 16, 39, w - 125, 29);
+        move_to(BROWSE, w - 101, 38, 85, 31);
+        if restore {
+            for (row, label, edit, button) in [
+                (0, C_LABEL, MANUAL_C, BROWSE_C),
+                (1, D_LABEL, MANUAL_D, BROWSE_D),
+            ] {
+                let y = 78 + row * 35;
+                move_to(label, 16, y + 4, 150, 24);
+                move_to(edit, 174, y, w - 283, 28);
+                move_to(button, w - 101, y - 1, 85, 30);
+            }
+        }
+        let y = if restore { 155 } else { 82 };
+        move_to(STATUS, 16, y, w - 32, 23);
+        move_to(OUTPUT, 16, y + 26, w - 32, (h - y - 86).max(38));
+        move_to(PREVIEW, 16, h - 47, 123, 32);
+        move_to(START, w - 242, h - 47, 115, 32);
+        move_to(CANCEL, w - 119, h - 47, 103, 32);
+    }
+}
+
+unsafe extern "system" fn window_proc(window: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    unsafe {
+        match msg {
+            WM_COMMAND => {
+                let id = (w & 0xffff) as i32;
+                let notification = (w >> 16) as u32;
+                // Queue commands so nested native dialog messages never alias Rust UI state.
+                if notification == BN_CLICKED
+                    && matches!(id, BROWSE | BROWSE_C | BROWSE_D | PREVIEW | START | CANCEL)
+                    || id == PACKAGE && notification == EN_CHANGE
+                {
+                    PostMessageW(window, ACTION, id as usize, 0);
+                }
+                0
+            }
+            WM_CLOSE => {
+                PostMessageW(window, ACTION, CLOSE_REQUEST, 0);
+                0
+            }
+            WM_SIZE => {
+                layout(window);
+                0
+            }
+            WM_GETMINMAXINFO => {
+                let limits = &mut *(l as *mut MINMAXINFO);
+                limits.ptMinTrackSize = POINT { x: 540, y: 450 };
+                0
+            }
+            WM_DESTROY => {
+                PostQuitMessage(0);
+                0
+            }
+            _ => DefWindowProcW(window, msg, w, l),
+        }
+    }
+}
+
+enum Operation {
+    Preview(PathBuf),
+    Backup(PathBuf),
+    Restore {
+        package: PathBuf,
+        c: Option<PathBuf>,
+        d: Option<PathBuf>,
+    },
+}
+
+struct Job {
+    cancel: Arc<AtomicBool>,
+    activity: Arc<Mutex<Option<String>>>,
+    result: mpsc::Receiver<Result<String, String>>,
+    preview: Option<PathBuf>,
+    started: Instant,
+    last_activity: Instant,
+    displayed_seconds: Option<u64>,
+}
+
+struct App {
+    window: HWND,
+    restore: bool,
+    previewed: Option<PathBuf>,
+    job: Option<Job>,
+}
+
+impl App {
+    fn text(&self, id: i32, text: impl AsRef<OsStr>) {
+        unsafe {
+            set_text(GetDlgItem(self.window, id), text);
+        }
+    }
+    fn enable(&self, id: i32, on: bool) {
+        unsafe {
+            let child = GetDlgItem(self.window, id);
+            if !child.is_null() {
+                EnableWindow(child, on as i32);
+            }
+        }
+    }
+    fn refresh(&self) {
+        let idle = self.job.is_none();
+        for id in [PACKAGE, BROWSE, MANUAL_C, MANUAL_D, BROWSE_C, BROWSE_D] {
+            self.enable(id, idle);
+        }
+        let path = edit_path(self.window, PACKAGE);
+        self.enable(PREVIEW, idle && path.is_some());
+        self.enable(
+            START,
+            idle && path.is_some() && (!self.restore || self.previewed == path),
+        );
+        self.enable(
+            CANCEL,
+            self.job
+                .as_ref()
+                .is_some_and(|j| j.preview.is_none() && !j.cancel.load(Ordering::Relaxed)),
+        );
+    }
+    fn start(&mut self, operation: Operation) {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let activity = Arc::new(Mutex::new(None));
+        let token = Arc::clone(&cancel);
+        let updates = Arc::clone(&activity);
+        let (send, result) = mpsc::channel();
+        let preview = match &operation {
+            Operation::Preview(p) => Some(p.clone()),
+            _ => None,
+        };
+        let launched = std::thread::Builder::new()
+            .name("transfer-worker".into())
+            .spawn(move || {
+                let mut progress = |s| {
+                    if let Ok(mut slot) = updates.lock() {
+                        *slot = Some(s);
+                    }
+                };
+                let outcome = match operation {
+                    Operation::Preview(p) => pc_transfer::preview(&p),
+                    Operation::Backup(p) => pc_transfer::backup(&p, &token, &mut progress),
+                    Operation::Restore { package, c, d } => pc_transfer::restore(
+                        &package,
+                        c.as_deref(),
+                        d.as_deref(),
+                        &token,
+                        &mut progress,
+                    ),
+                };
+                let _ = send.send(outcome);
+            });
+        if let Err(e) = launched {
+            dialog(self.window, "無法啟動工作", &e.to_string(), MB_ICONERROR);
+            return;
+        }
+        let now = Instant::now();
+        self.text(
+            OUTPUT,
+            if preview.is_some() {
+                "正在讀取備份清單…"
+            } else {
+                "正在啟動，請稍候…"
+            },
+        );
+        self.job = Some(Job {
+            cancel,
+            activity,
+            result,
+            preview,
+            started: now,
+            last_activity: now,
+            displayed_seconds: None,
+        });
+        self.refresh();
+        self.poll();
+    }
+    fn poll(&mut self) {
+        let Some(job) = self.job.as_mut() else {
+            return;
+        };
+        let result = match job.result.try_recv() {
+            Ok(result) => Some(result),
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Some(Err("背景工作意外中止，請檢查備份結果後再繼續。".to_owned()))
+            }
+            Err(mpsc::TryRecvError::Empty) => None,
+        };
+        if let Some(result) = result {
+            let preview = job.preview.clone();
+            let was_preview = preview.is_some();
+            self.job = None;
+            let (status, detail) = match result {
+                Ok(detail) => {
+                    if was_preview {
+                        self.previewed = preview;
+                    }
+                    (
+                        if was_preview {
+                            "預覽完成。請核對備份內容與還原位置。"
+                        } else {
+                            "執行結果"
+                        },
+                        detail,
+                    )
+                }
+                Err(detail) => ("無法完成", detail),
+            };
+            self.text(STATUS, status);
+            self.text(OUTPUT, display_text(&detail));
+            self.refresh();
+            return;
+        }
+        let activity = job.activity.lock().ok().and_then(|mut s| s.take());
+        if activity.is_some() {
+            job.last_activity = Instant::now();
+        }
+        let seconds = job.started.elapsed().as_secs();
+        let since = job.last_activity.elapsed().as_secs();
+        let changed = job.displayed_seconds != Some(seconds) || activity.is_some();
+        job.displayed_seconds = Some(seconds);
+        let on_cancel = job.cancel.load(Ordering::Relaxed);
+        if changed {
+            let phase = if on_cancel {
+                "已收到取消要求，正在收尾"
+            } else if job.preview.is_some() {
+                "讀取預覽"
+            } else {
+                "執行中"
+            };
+            self.text(
+                STATUS,
+                format!("{phase}　經過 {seconds} 秒　距上次工作回報 {since} 秒"),
+            );
+        }
+        if let Some(s) = activity {
+            self.text(OUTPUT, display_text(&s));
+        }
+    }
+    fn cancel(&mut self) {
+        let Some(job) = self.job.as_ref() else {
+            return;
+        };
+        if job.preview.is_none() {
+            if !job.cancel.swap(true, Ordering::Relaxed) {
+                self.text(STATUS, "已收到取消要求，正在等待目前工作安全收尾。");
+            }
+        } else {
+            self.text(STATUS, "預覽仍在讀取，請等候結果。");
+        }
+        self.refresh();
+    }
+    fn action(&mut self, id: usize) {
+        if id == CLOSE_REQUEST {
+            if self.job.is_some() {
+                self.cancel();
+            } else {
+                unsafe {
+                    DestroyWindow(self.window);
+                }
+            }
+            return;
+        }
+        if self.job.is_some() {
+            if id as i32 == CANCEL {
+                self.cancel();
+            }
+            return;
+        }
+        let id = id as i32;
+        let path = edit_path(self.window, PACKAGE);
+        match id {
+            PACKAGE => {
+                if self.restore && self.previewed.is_some() && self.previewed != path {
+                    self.previewed = None;
+                    self.text(OUTPUT, "請重新預覽這個備份資料夾。");
+                    self.text(STATUS, "等待預覽");
+                }
+            }
+            BROWSE | BROWSE_C | BROWSE_D => {
+                let (edit, label) = match id {
+                    BROWSE_C => (MANUAL_C, "選擇人工 C 區內容要放回的位置"),
+                    BROWSE_D => (MANUAL_D, "選擇人工 D 區內容要放回的位置"),
+                    _ => (
+                        PACKAGE,
+                        if self.restore {
+                            "選擇要還原的備份資料夾"
+                        } else {
+                            "選擇儲存備份的位置"
+                        },
+                    ),
+                };
+                if let Some(p) = browse_folder(self.window, label) {
+                    self.text(edit, p.as_os_str());
+                }
+            }
+            PREVIEW | START => {
+                let Some(p) = path else {
+                    return;
+                };
+                if !p.is_absolute() {
+                    dialog(
+                        self.window,
+                        "資料夾位置",
+                        "請輸入完整路徑或使用「瀏覽」。",
+                        MB_ICONWARNING,
+                    );
+                    return;
+                }
+                if id == PREVIEW {
+                    self.previewed = None;
+                    self.start(Operation::Preview(p));
+                } else if self.restore {
+                    if self.previewed.as_ref() != Some(&p) {
+                        return;
+                    }
+                    let c = edit_path(self.window, MANUAL_C);
+                    let d = edit_path(self.window, MANUAL_D);
+                    if [c.as_deref(), d.as_deref()]
+                        .iter()
+                        .flatten()
+                        .any(|v| !v.is_absolute())
+                    {
+                        dialog(
+                            self.window,
+                            "人工資料目的地",
+                            "請為人工區指定完整路徑，或清空欄位以略過。",
+                            MB_ICONWARNING,
+                        );
+                        return;
+                    }
+                    fn target(p: Option<&Path>) -> String {
+                        p.map(|v| v.display().to_string())
+                            .unwrap_or_else(|| "留待人工處理".into())
+                    }
+                    let msg = format!(
+                        "從以下備份還原到目前登入帳號：\n{}\n\n人工 C 區：{}\n人工 D 區：{}\n\n確認開始？",
+                        p.display(),
+                        target(c.as_deref()),
+                        target(d.as_deref())
+                    );
+                    if dialog(
+                        self.window,
+                        "確認還原",
+                        &msg,
+                        MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION,
+                    ) == IDYES
+                    {
+                        self.start(Operation::Restore { package: p, c, d });
+                    }
+                } else {
+                    self.start(Operation::Backup(p));
+                }
+            }
+            _ => {}
+        }
+        self.refresh();
+    }
+}
+
+fn open(restore: bool) -> Result<(), String> {
+    unsafe {
+        let instance = GetModuleHandleW(null());
+        let class = wide("WesPcTransferWindow");
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(window_proc),
+            hInstance: instance,
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            hbrBackground: (COLOR_BTNFACE + 1) as usize as HBRUSH,
+            lpszClassName: class.as_ptr(),
+            ..zeroed()
+        };
+        if RegisterClassW(&wc) == 0 {
+            return Err(format!("註冊視窗失敗，代碼 {}", GetLastError()));
+        }
+        let window = CreateWindowExW(
+            WS_EX_CONTROLPARENT,
+            class.as_ptr(),
+            wide(if restore {
+                "換機還原"
+            } else {
+                "換機備份"
+            })
+            .as_ptr(),
+            WS_OVERLAPPEDWINDOW,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            750,
+            475,
+            null_mut(),
+            null_mut(),
+            instance,
+            null(),
+        );
+        if window.is_null() {
+            return Err(format!("建立視窗失敗，代碼 {}", GetLastError()));
+        }
+        let edit = WS_TABSTOP | ES_AUTOHSCROLL as u32;
+        let button = WS_TABSTOP | BS_PUSHBUTTON as u32;
+        control(
+            window,
+            CAPTION,
+            "STATIC",
+            if restore {
+                "備份資料夾"
+            } else {
+                "儲存備份的位置"
+            },
+            0,
+        )?;
+        control(window, PACKAGE, "EDIT", "", edit)?;
+        control(window, BROWSE, "BUTTON", "瀏覽…", button)?;
+        if restore {
+            for (label, id, browse, title) in [
+                (C_LABEL, MANUAL_C, BROWSE_C, "人工 C 區（留白略過）"),
+                (D_LABEL, MANUAL_D, BROWSE_D, "人工 D 區（留白略過）"),
+            ] {
+                control(window, label, "STATIC", title, 0)?;
+                control(window, id, "EDIT", "", edit)?;
+                control(window, browse, "BUTTON", "瀏覽…", button)?;
+            }
+        }
+        control(
+            window,
+            STATUS,
+            "STATIC",
+            if restore {
+                "選取備份資料夾後，先預覽內容。"
+            } else {
+                "選擇目的地後，開始備份目前登入者的資料。"
+            },
+            0,
+        )?;
+        control(
+            window,
+            OUTPUT,
+            "EDIT",
+            "",
+            WS_VSCROLL | WS_TABSTOP | (ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32,
+        )?;
+        if restore {
+            control(window, PREVIEW, "BUTTON", "預覽備份內容", button)?;
+        }
+        control(
+            window,
+            START,
+            "BUTTON",
+            if restore {
+                "開始還原"
+            } else {
+                "開始備份"
+            },
+            button,
+        )?;
+        control(window, CANCEL, "BUTTON", "取消工作", button)?;
+        layout(window);
+        let mut app = App {
+            window,
+            restore,
+            previewed: None,
+            job: None,
+        };
+        app.refresh();
+        if SetTimer(window, 1, 200, None) == 0 {
+            return Err("無法建立進度更新計時器。".into());
+        }
+        ShowWindow(window, SW_SHOW);
+        SetFocus(GetDlgItem(window, PACKAGE));
+        let mut msg: MSG = zeroed();
+        loop {
+            let received = GetMessageW(&mut msg, null_mut(), 0, 0);
+            if received == 0 {
+                return Ok(());
+            }
+            if received < 0 {
+                return Err(format!("無法讀取視窗訊息，代碼 {}", GetLastError()));
+            }
+            if msg.hwnd == window && msg.message == ACTION {
+                app.action(msg.wParam);
+                continue;
+            }
+            if msg.hwnd == window && msg.message == WM_TIMER {
+                app.poll();
+                continue;
+            }
+            if IsDialogMessageW(window, &msg) == 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+    }
+}
+
+pub fn run(restore: bool) {
+    let hr = unsafe { CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) };
+    if hr < 0 {
+        dialog(
+            null_mut(),
+            "換機工具",
+            &format!("資料夾選擇器無法初始化（{hr:#010x}）。"),
+            MB_ICONERROR,
+        );
+        return;
+    }
+    if let Err(e) = open(restore) {
+        dialog(null_mut(), "換機工具", &e, MB_ICONERROR);
+    }
+    unsafe {
+        CoUninitialize();
+    }
+}

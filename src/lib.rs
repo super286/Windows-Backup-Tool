@@ -1,0 +1,496 @@
+//! Portable Windows PC migration packages. Format 1 maps only top-level folders.
+mod platform;
+pub mod transfer;
+
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::fmt::Write as _;
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::os::windows::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tempfile::NamedTempFile;
+use transfer::{TransferReport, check_separate, transfer};
+
+const MANIFEST: &str = "backup-manifest.json";
+const IDS: &[(&str, &str)] = &[
+    ("desktop", "桌面"),
+    ("documents", "文件"),
+    ("downloads", "下載"),
+    ("pictures", "圖片"),
+    ("videos", "影片"),
+    ("favorites", "我的最愛"),
+];
+
+#[derive(Serialize, Deserialize)]
+struct Folder {
+    id: String,
+    directory: String,
+    source: Option<PathBuf>,
+    status: String,
+    files: u64,
+    bytes: u64,
+    exceptions: u64,
+}
+#[derive(Serialize, Deserialize)]
+struct Manifest {
+    format_version: u32,
+    computer: String,
+    status: String,
+    folders: Vec<Folder>,
+}
+
+fn label(id: &str) -> Result<&'static str, String> {
+    IDS.iter()
+        .find(|(k, _)| *k == id)
+        .map(|(_, v)| *v)
+        .ok_or_else(|| format!("未知的資料項目：{id}"))
+}
+fn timestamp() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+}
+fn system_folders() -> Vec<(String, Result<PathBuf, String>)> {
+    IDS.iter()
+        .map(|(id, _)| (id.to_string(), platform::known_folder(id)))
+        .collect()
+}
+fn check_ids<T>(items: &[(String, T)]) -> Result<(), String> {
+    let mut seen = HashSet::new();
+    for (id, _) in items {
+        label(id)?;
+        if !seen.insert(id) {
+            return Err(format!("資料項目重複：{id}"));
+        }
+    }
+    if items.is_empty() {
+        return Err("未選取任何資料項目".into());
+    }
+    Ok(())
+}
+fn write_manifest(package: &Path, m: &Manifest) -> Result<(), String> {
+    let action = || -> std::io::Result<()> {
+        let mut f = NamedTempFile::new_in(package)?;
+        serde_json::to_writer_pretty(&mut f, m)?;
+        f.as_file().sync_all()?;
+        f.persist(package.join(MANIFEST))?;
+        Ok(())
+    };
+    action().map_err(|e| format!("無法保存還原清單 {}：{e}", package.display()))
+}
+fn read_manifest(package: &Path) -> Result<Manifest, String> {
+    let f = File::open(package.join(MANIFEST)).map_err(|e| format!("無法開啟還原清單：{e}"))?;
+    if f.metadata().map_err(|e| e.to_string())?.len() > 1024 * 1024 {
+        return Err("還原清單超過格式大小上限".into());
+    }
+    let m: Manifest =
+        serde_json::from_reader(f.take(1024 * 1024)).map_err(|e| format!("無效的還原清單：{e}"))?;
+    if m.format_version != 1 {
+        return Err(format!("不支援的備份格式版本 {}", m.format_version));
+    }
+    if !matches!(
+        m.status.as_str(),
+        "complete" | "partial" | "cancelled" | "running"
+    ) {
+        return Err("無法辨識備份狀態".into());
+    }
+    if m.status == "running" {
+        // The producing process holds this handle without file sharing. After
+        // an interruption only previously checkpointed items can be restored.
+        File::open(package.join("backup-session.lock"))
+            .map_err(|e| format!("備份仍在執行或無法確認其狀態：{e}"))?;
+    }
+    let mut seen = HashSet::new();
+    for item in &m.folders {
+        label(&item.id)?;
+        if item.directory != format!("Data/{}", item.id)
+            || !seen.insert(&item.id)
+            || (m.status == "complete" && (item.status != "complete" || item.exceptions != 0))
+            || !matches!(
+                item.status.as_str(),
+                "pending" | "partial" | "complete" | "cancelled"
+            )
+        {
+            return Err("還原清單的目錄或項目無效".into());
+        }
+    }
+    if m.folders.is_empty() {
+        return Err("備份清單沒有資料項目".into());
+    }
+    Ok(m)
+}
+fn status_zh(status: &str) -> &str {
+    match status {
+        "complete" => "完成",
+        "partial" => "有缺漏",
+        "cancelled" => "已取消",
+        "running" => "中斷，僅可還原上次已記錄的項目",
+        _ => "未完成",
+    }
+}
+fn new_package(
+    destination: &Path,
+    roots: &[(String, Result<PathBuf, String>)],
+) -> Result<PathBuf, String> {
+    transfer::check_root(destination)?;
+    // Check the actual run subdirectory, so a sibling of a source is usable.
+    let key = timestamp();
+    for (_, source) in roots {
+        if let Ok(source) = source {
+            check_separate(source, &destination.join(format!("PC-Backup-{key}-000")))?;
+        }
+    }
+    fs::create_dir_all(destination).map_err(|e| format!("建立目的地失敗：{e}"))?;
+    for seq in 0..1000 {
+        let p = destination.join(format!("PC-Backup-{key}-{seq:03}"));
+        if seq > 0 {
+            for (_, source) in roots {
+                if let Ok(source) = source {
+                    check_separate(source, &p)?;
+                }
+            }
+        }
+        match fs::create_dir(&p) {
+            Ok(()) => return Ok(p),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("建立備份資料夾失敗：{e}")),
+        }
+    }
+    Err("無法建立獨立的備份資料夾".into())
+}
+fn run_backup(
+    destination: &Path,
+    roots: &[(String, Result<PathBuf, String>)],
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(String),
+) -> Result<PathBuf, String> {
+    check_ids(roots)?;
+    let roots = roots
+        .iter()
+        .map(|(id, root)| {
+            let path = root.clone().and_then(|p| {
+                transfer::check_root(&p).map_err(|e| format!("{}：{e}", p.display()))?;
+                Ok(p)
+            });
+            (id.clone(), path)
+        })
+        .collect::<Vec<_>>();
+    let package = new_package(destination, &roots)?;
+    let mut action = || -> Result<(), String> {
+        let mut m = Manifest {
+            format_version: 1,
+            computer: platform::computer_name().unwrap_or_else(|_| "無法取得".into()),
+            status: "running".into(),
+            folders: roots
+                .iter()
+                .map(|(id, source)| Folder {
+                    id: id.clone(),
+                    directory: format!("Data/{id}"),
+                    source: source.as_ref().ok().cloned(),
+                    status: "pending".into(),
+                    files: 0,
+                    bytes: 0,
+                    exceptions: 0,
+                })
+                .collect(),
+        };
+        let _session = File::options()
+            .write(true)
+            .create_new(true)
+            .share_mode(0)
+            .open(package.join("backup-session.lock"))
+            .map_err(|e| e.to_string())?;
+        write_manifest(&package, &m)?;
+        let ioerr = |e: std::io::Error| e.to_string();
+        for d in ["Data", "drive_C", "drive_D"] {
+            fs::create_dir(package.join(d)).map_err(ioerr)?
+        }
+        progress("擷取來源電腦名稱與網路資訊".into());
+        fs::write(
+            package.join("SOURCE_MACHINE_INFO.txt"),
+            platform::machine_summary(),
+        )
+        .map_err(ioerr)?;
+        let mut log = File::create(package.join("backup-result.txt")).map_err(ioerr)?;
+        for (i, (_, root)) in roots.iter().enumerate() {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            let item = &mut m.folders[i];
+            let name = label(&item.id)?;
+            progress(format!("備份 {}/{}　{name}", i + 1, roots.len()));
+            let mut last_saved = None::<Instant>;
+            let result = match root {
+                Ok(source) => transfer(
+                    source,
+                    &package.join(&item.directory),
+                    cancel,
+                    &mut |activity| {
+                        if last_saved.is_none_or(|t| t.elapsed() >= Duration::from_secs(5)) {
+                            let _ = fs::write(
+                                package.join("last-activity.txt"),
+                                format!("{}　{name}\r\n{activity}", timestamp()),
+                            );
+                            last_saved = Some(Instant::now());
+                        }
+                        progress(activity);
+                    },
+                ),
+                Err(msg) => TransferReport {
+                    errors: vec![msg.clone()],
+                    ..Default::default()
+                },
+            };
+            item.status = if result.cancelled {
+                "cancelled"
+            } else if result.errors.is_empty() {
+                "complete"
+            } else {
+                "partial"
+            }
+            .into();
+            item.files = result.copied + result.identical;
+            item.bytes = result.verified_bytes;
+            item.exceptions = result.errors.len() as u64;
+            writeln!(
+                log,
+                "{name}　{}　{} 個檔案　{} bytes",
+                status_zh(&item.status),
+                item.files,
+                item.bytes
+            )
+            .map_err(ioerr)?;
+            for error in result.errors {
+                writeln!(log, "  {error}").map_err(ioerr)?
+            }
+            log.flush().map_err(ioerr)?;
+            write_manifest(&package, &m)?;
+            if result.destination_failed {
+                break;
+            }
+        }
+        m.status = if cancel.load(Ordering::Relaxed) {
+            "cancelled"
+        } else if m.folders.iter().all(|x| x.status == "complete") {
+            "complete"
+        } else {
+            "partial"
+        }
+        .into();
+        write_manifest(&package, &m)
+    };
+    action().map_err(|e| format!("{}\n備份位置：{}", e, package.display()))?;
+    Ok(package)
+}
+pub fn backup_folders(
+    destination: &Path,
+    folders: &[(String, PathBuf)],
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(String),
+) -> Result<PathBuf, String> {
+    let roots = folders
+        .iter()
+        .map(|(id, p)| (id.clone(), Ok(p.clone())))
+        .collect::<Vec<_>>();
+    run_backup(destination, &roots, cancel, progress)
+}
+pub fn backup(
+    destination: &Path,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(String),
+) -> Result<String, String> {
+    platform::check_interactive_identity()?;
+    let p = run_backup(destination, &system_folders(), cancel, progress)?;
+    let m = read_manifest(&p)?;
+    Ok(format!(
+        "備份{}　{}\r\n請見 backup-result.txt。可另行補放 drive_C、drive_D。",
+        status_zh(&m.status),
+        p.display()
+    ))
+}
+pub fn preview(package: &Path) -> Result<String, String> {
+    platform::check_interactive_identity()?;
+    let m = read_manifest(package)?;
+    let mut text = format!(
+        "舊機：{}　新機：{}　來源備份：{}\r\n",
+        m.computer,
+        platform::computer_name().unwrap_or_default(),
+        status_zh(&m.status)
+    );
+    for f in m.folders {
+        let target = platform::known_folder(&f.id)
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|e| e);
+        let _ = write!(
+            text,
+            "{} → {}　{} 個檔案　{}\r\n",
+            label(&f.id)?,
+            target,
+            f.files,
+            status_zh(&f.status)
+        );
+    }
+    text.push_str("舊機 IP 詳見 SOURCE_MACHINE_INFO.txt。人工 C、D 可指定目錄或自行處理。");
+    Ok(text)
+}
+
+fn run_restore(
+    package: &Path,
+    targets: &[(String, Result<PathBuf, String>)],
+    manual_c: Option<&Path>,
+    manual_d: Option<&Path>,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(String),
+) -> Result<String, String> {
+    let m = read_manifest(package)?;
+    check_ids(targets)?;
+    // Validate all selected destinations before creating anything.
+    let mut selected = Vec::new();
+    for (id, path) in targets {
+        if m.folders.iter().any(|f| &f.id == id)
+            && let Ok(p) = path
+        {
+            selected.push(p.as_path())
+        }
+    }
+    for target in &selected {
+        check_separate(package, target)?
+    }
+    for target in [manual_c, manual_d].into_iter().flatten() {
+        transfer::check_manual_target(package, target)?;
+    }
+    let mut summary = String::new();
+    let mut partial = m.status != "complete";
+    let _ = writeln!(
+        summary,
+        "舊機備份：{}。來源缺漏請查閱備份內 backup-result.txt。",
+        status_zh(&m.status)
+    );
+    let mut destination_failed = false;
+    let mut record =
+        |name: &str, target: &Path, r: TransferReport, expected: Option<(u64, u64)>| -> bool {
+            let count = r.copied + r.identical;
+            let mismatch = expected.is_some_and(|(n, b)| n != count || b != r.verified_bytes);
+            partial |= mismatch || !r.errors.is_empty() || r.cancelled;
+            let _ = writeln!(
+                summary,
+                "{name} → {}：複製 {}，已相同 {}，衝突保留 {}。",
+                target.display(),
+                r.copied,
+                r.identical,
+                r.conflicts
+            );
+            if mismatch {
+                let _ = writeln!(summary, "  檔案數或位元組與備份紀錄不符。");
+            }
+            for e in r.errors {
+                let _ = writeln!(summary, "  {e}");
+            }
+            r.destination_failed
+        };
+    let mut omitted = Vec::new();
+    for item in &m.folders {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let name = label(&item.id)?;
+        if item.status == "pending" {
+            omitted.push(format!("{name}：舊機未執行備份"));
+            continue;
+        }
+        match targets
+            .iter()
+            .find(|(id, _)| id == &item.id)
+            .map(|(_, p)| p)
+        {
+            Some(Ok(p)) => {
+                progress(format!("還原 {name} → {}", p.display()));
+                let r = transfer(&package.join(&item.directory), p, cancel, progress);
+                if record(name, p, r, Some((item.files, item.bytes))) {
+                    destination_failed = true;
+                    break;
+                }
+            }
+            Some(Err(e)) => omitted.push(format!("{name}：{e}")),
+            None => omitted.push(format!("{name}：未指定目的地")),
+        }
+    }
+    for (dir, target) in [("drive_C", manual_c), ("drive_D", manual_d)] {
+        if cancel.load(Ordering::Relaxed) || destination_failed {
+            break;
+        }
+        if let Some(target) = target {
+            progress(format!("還原 {dir} → {}", target.display()));
+            let r = transfer::transfer_manual(package, dir, target, cancel, progress);
+            destination_failed = record(dir, target, r, None);
+        }
+    }
+    partial |= !omitted.is_empty();
+    if destination_failed {
+        partial = true;
+        let _ = writeln!(summary, "目的地無法繼續寫入，已停止剩餘工作。");
+    }
+    for line in omitted {
+        let _ = writeln!(summary, "{line}");
+    }
+    let state = if cancel.load(Ordering::Relaxed) {
+        "已取消"
+    } else if partial {
+        "有缺漏"
+    } else {
+        "完成"
+    };
+    Ok(format!("還原{state}\r\n{}", summary.replace('\n', "\r\n")))
+}
+pub fn restore_folders(
+    package: &Path,
+    targets: &[(String, PathBuf)],
+    manual_c: Option<&Path>,
+    manual_d: Option<&Path>,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(String),
+) -> Result<String, String> {
+    let roots = targets
+        .iter()
+        .map(|(id, p)| (id.clone(), Ok(p.clone())))
+        .collect::<Vec<_>>();
+    run_restore(package, &roots, manual_c, manual_d, cancel, progress)
+}
+pub fn restore(
+    package: &Path,
+    manual_c: Option<&Path>,
+    manual_d: Option<&Path>,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(String),
+) -> Result<String, String> {
+    platform::check_interactive_identity()?;
+    let summary = run_restore(
+        package,
+        &system_folders(),
+        manual_c,
+        manual_d,
+        cancel,
+        progress,
+    )?;
+    let record = || -> std::io::Result<PathBuf> {
+        let base = std::env::var_os("LOCALAPPDATA")
+            .ok_or_else(|| std::io::Error::other("找不到本機應用程式資料夾"))?;
+        let dir = PathBuf::from(base).join("PC-Transfer").join("Reports");
+        fs::create_dir_all(&dir)?;
+        let mut file = tempfile::Builder::new()
+            .prefix("restore-")
+            .suffix(".txt")
+            .tempfile_in(dir)?;
+        file.write_all(summary.as_bytes())?;
+        let (_, path) = file.keep()?;
+        Ok(path)
+    };
+    match record() {
+        Ok(path) => Ok(format!("結果紀錄：{}\r\n{summary}", path.display())),
+        Err(e) => Ok(format!("無法保存結果紀錄：{e}\r\n{summary}")),
+    }
+}
