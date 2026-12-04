@@ -1,4 +1,6 @@
 //! Portable Windows PC migration packages. Format 1 maps only top-level folders.
+pub mod bookmarks;
+mod naming;
 mod platform;
 pub mod transfer;
 
@@ -40,6 +42,8 @@ struct Manifest {
     computer: String,
     status: String,
     folders: Vec<Folder>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    bookmarks: Vec<bookmarks::BookmarkExport>,
 }
 
 fn label(id: &str) -> Result<&'static str, String> {
@@ -135,11 +139,12 @@ fn status_zh(status: &str) -> &str {
 fn new_package(
     destination: &Path,
     roots: &[(String, Result<PathBuf, String>)],
+    computer: &str,
 ) -> Result<PathBuf, String> {
     transfer::check_root(destination)?;
-    let key = timestamp();
+    let names = naming::RunName::new(computer);
     for seq in 0..1000 {
-        let p = destination.join(format!("PC-Backup-{key}-{seq:03}"));
+        let p = destination.join(names.next_name()?);
         for (_, source) in roots {
             if let Ok(source) = source {
                 transfer::check_backup_package(source, destination, &p)?;
@@ -159,6 +164,7 @@ fn new_package(
 fn run_backup(
     destination: &Path,
     roots: &[(String, Result<PathBuf, String>)],
+    browser_roots: Result<&[(String, PathBuf)], String>,
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(String),
 ) -> Result<PathBuf, String> {
@@ -173,11 +179,13 @@ fn run_backup(
             (id.clone(), path)
         })
         .collect::<Vec<_>>();
-    let package = new_package(destination, &roots)?;
-    let mut action = || -> Result<(), String> {
+    let computer = platform::computer_name().unwrap_or_else(|_| "PC".into());
+    let package = new_package(destination, &roots, &computer)?;
+    let action = || -> Result<(), String> {
         let mut m = Manifest {
             format_version: 1,
-            computer: platform::computer_name().unwrap_or_else(|_| "無法取得".into()),
+            computer,
+            bookmarks: Vec::new(),
             status: "running".into(),
             folders: roots
                 .iter()
@@ -210,6 +218,26 @@ fn run_backup(
         )
         .map_err(ioerr)?;
         let mut log = File::create(package.join("backup-result.txt")).map_err(ioerr)?;
+        m.bookmarks = match browser_roots {
+            Ok(browsers) => bookmarks::export_bookmarks(&package, browsers, cancel, progress),
+            Err(error) => ["Chrome", "Edge"]
+                .iter()
+                .map(|name| bookmarks::BookmarkExport {
+                    browser: (*name).into(),
+                    profile: String::new(),
+                    profile_dir: String::new(),
+                    path: None,
+                    count: 0,
+                    status: "failed".into(),
+                    detail: error.clone(),
+                })
+                .collect(),
+        };
+        for item in &m.bookmarks {
+            writeln!(log, "{}", bookmark_summary(item)).map_err(ioerr)?;
+        }
+        log.flush().map_err(ioerr)?;
+        write_manifest(&package, &m)?;
         for (i, (_, root)) in roots.iter().enumerate() {
             if cancel.load(Ordering::Relaxed) {
                 break;
@@ -271,7 +299,11 @@ fn run_backup(
         }
         m.status = if cancel.load(Ordering::Relaxed) {
             "cancelled"
-        } else if m.folders.iter().all(|x| x.status == "complete") {
+        } else if m.folders.iter().all(|x| x.status == "complete")
+            && m.bookmarks
+                .iter()
+                .all(|b| matches!(b.status.as_str(), "complete" | "empty" | "absent"))
+        {
             "complete"
         } else {
             "partial"
@@ -292,7 +324,32 @@ pub fn backup_folders(
         .iter()
         .map(|(id, p)| (id.clone(), Ok(p.clone())))
         .collect::<Vec<_>>();
-    run_backup(destination, &roots, cancel, progress)
+    run_backup(destination, &roots, Ok(&[]), cancel, progress)
+}
+
+fn bookmark_summary(item: &bookmarks::BookmarkExport) -> String {
+    let state = match item.status.as_str() {
+        "complete" => format!("已匯出 {} 筆", item.count),
+        "empty" => "已確認 0 筆".into(),
+        "absent" => "未找到本機瀏覽器資料".into(),
+        "partial" => format!("部分匯出，已寫入 {} 筆", item.count),
+        "cancelled" => "已取消".into(),
+        _ => "未能匯出".into(),
+    };
+    let profile = if item.profile.is_empty() {
+        String::new()
+    } else {
+        format!("／{}", item.profile)
+    };
+    let file = item
+        .path
+        .as_ref()
+        .map(|p| format!("　{p}"))
+        .unwrap_or_default();
+    format!(
+        "{}{} 書籤：{}{}　{}",
+        item.browser, profile, state, file, item.detail
+    )
 }
 pub fn default_backup_destination() -> Result<PathBuf, String> {
     let executable = std::env::current_exe().map_err(|e| format!("無法取得程式位置：{e}"))?;
@@ -315,13 +372,29 @@ pub fn backup_outcome(
     progress: &mut dyn FnMut(String),
 ) -> Result<BackupCompletion, String> {
     platform::check_interactive_identity()?;
-    let p = run_backup(destination, &system_folders(), cancel, progress)?;
+    let browsers = platform::known_folder("local_app_data").map(|p| {
+        vec![
+            ("Chrome".into(), p.join("Google/Chrome/User Data")),
+            ("Edge".into(), p.join("Microsoft/Edge/User Data")),
+        ]
+    });
+    let p = run_backup(
+        destination,
+        &system_folders(),
+        browsers.as_deref().map_err(Clone::clone),
+        cancel,
+        progress,
+    )?;
     let m = read_manifest(&p)?;
-    let message = format!(
+    let mut message = format!(
         "備份{}　{}\r\n請見 backup-result.txt。可另行補放 drive_C、drive_D。",
         status_zh(&m.status),
         p.display()
     );
+    for b in &m.bookmarks {
+        message.push_str("\r\n");
+        message.push_str(&bookmark_summary(b));
+    }
     Ok(BackupCompletion {
         directory: p,
         complete: m.status == "complete",
@@ -635,4 +708,112 @@ fn restore_system(
     };
     result.message = format!("{note}\r\n{}", result.message);
     Ok(result)
+}
+
+#[cfg(test)]
+mod backup_workflow_tests {
+    use super::*;
+
+    #[test]
+    fn concurrent_runs_from_one_host_create_distinct_directories() {
+        use std::collections::HashSet;
+        use std::sync::Barrier;
+        let tmp = tempfile::tempdir().unwrap();
+        let destination = tmp.path().join("shared");
+        let barrier = Barrier::new(12);
+        let paths = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..12)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        new_package(&destination, &[], "同一台電腦").unwrap()
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .collect::<HashSet<_>>()
+        });
+        assert_eq!(paths.len(), 12);
+        assert!(paths.iter().all(|path| path.is_dir()));
+    }
+
+    #[test]
+    fn a_failed_profile_is_reported_without_losing_other_bookmarks_or_documents() {
+        let tmp = tempfile::tempdir().unwrap();
+        let chrome = tmp.path().join("User Data");
+        let documents = tmp.path().join("documents");
+        for path in [
+            chrome.join("Default"),
+            chrome.join("Profile 2"),
+            documents.clone(),
+        ] {
+            fs::create_dir_all(path).unwrap();
+        }
+        let roots = serde_json::json!({
+            "bookmark_bar":{"type":"folder","name":"Bookmarks bar","children":[
+                {"type":"url","name":"公務網站","url":"https://example.test/office"}
+            ]},
+            "other":{"type":"folder","name":"Other bookmarks","children":[]},
+            "synced":{"type":"folder","name":"Mobile bookmarks","children":[]}
+        });
+        fs::write(
+            chrome.join("Local State"),
+            r#"{"profile":{"info_cache":{"Default":{"name":"工作"},"Profile 2":{"name":"其他"}}}}"#,
+        )
+        .unwrap();
+        fs::write(
+            chrome.join("Default/Bookmarks"),
+            serde_json::to_vec(&serde_json::json!({"version":1,"roots":roots})).unwrap(),
+        )
+        .unwrap();
+        fs::write(chrome.join("Profile 2/Bookmarks"), b"broken json").unwrap();
+        fs::write(documents.join("note"), b"documents continue").unwrap();
+        let browsers = [
+            ("Chrome".into(), chrome),
+            ("Edge".into(), tmp.path().join("absent")),
+        ];
+        let local = [("documents".into(), Ok(documents))];
+        let mut checkpoint = false;
+        let p = run_backup(
+            &tmp.path().join("out"),
+            &local,
+            Ok(&browsers),
+            &AtomicBool::new(false),
+            &mut |event| {
+                if event.starts_with("備份 1/1") {
+                    let directory = fs::read_dir(tmp.path().join("out"))
+                        .unwrap()
+                        .next()
+                        .unwrap()
+                        .unwrap()
+                        .path();
+                    let bytes = fs::read(directory.join(MANIFEST)).unwrap();
+                    let m: Manifest = serde_json::from_slice(&bytes).unwrap();
+                    checkpoint = m.bookmarks.iter().any(|b| {
+                        b.count == 1 && b.path.as_ref().is_some_and(|f| directory.join(f).is_file())
+                    });
+                }
+            },
+        )
+        .unwrap();
+        assert!(
+            checkpoint,
+            "bookmarks must already be saved when file copying starts"
+        );
+        assert_eq!(
+            fs::read(p.join("Data/documents/note")).unwrap(),
+            b"documents continue"
+        );
+        let m = read_manifest(&p).unwrap();
+        assert_eq!(m.status, "partial");
+        assert!(
+            m.bookmarks.iter().any(|b| b.profile_dir == "Profile 2"
+                && matches!(b.status.as_str(), "failed" | "partial"))
+        );
+        let log = fs::read_to_string(p.join("backup-result.txt")).unwrap();
+        assert!(log.contains("已匯出 1 筆"));
+        assert!(log.contains("未能匯出") || log.contains("部分匯出"));
+    }
 }

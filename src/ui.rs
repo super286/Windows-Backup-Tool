@@ -791,15 +791,29 @@ fn open(restore: bool) -> Result<(), String> {
         }
         let instance = GetModuleHandleW(null());
         let class = wide("WesPcTransferWindow");
-        let wc = WNDCLASSW {
+        // Each binary embeds its own multi-size application icon at resource ID 1.
+        let icon = |width, height| {
+            LoadImageW(
+                instance,
+                std::ptr::without_provenance(1),
+                IMAGE_ICON,
+                GetSystemMetrics(width),
+                GetSystemMetrics(height),
+                LR_SHARED,
+            )
+        };
+        let wc = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(window_proc),
             hInstance: instance,
+            hIcon: icon(SM_CXICON, SM_CYICON),
+            hIconSm: icon(SM_CXSMICON, SM_CYSMICON),
             hCursor: LoadCursorW(null_mut(), IDC_ARROW),
             hbrBackground: GetSysColorBrush(if restore { COLOR_BTNFACE } else { COLOR_WINDOW }),
             lpszClassName: class.as_ptr(),
             ..zeroed()
         };
-        if RegisterClassW(&wc) == 0 {
+        if RegisterClassExW(&wc) == 0 {
             return Err(format!("註冊視窗失敗，代碼 {}", GetLastError()));
         }
         let (mut x, mut y) = (CW_USEDEFAULT, CW_USEDEFAULT);
@@ -841,7 +855,7 @@ fn open(restore: bool) -> Result<(), String> {
                 window,
                 SCOPE,
                 "STATIC",
-                "自動備份個人資料夾。其他檔案可在完成後手動補入 drive_C、drive_D。",
+                "先匯出 Chrome、Edge 書籤，再備份個人資料。人工補件請放入 drive_C、drive_D。",
                 0,
             )?;
         }

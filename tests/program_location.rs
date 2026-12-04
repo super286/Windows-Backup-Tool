@@ -100,7 +100,14 @@ fn staged_executable_backup() {
     let package = fs::canonicalize(package).expect("resolve the new package");
     assert_eq!(package.parent(), Some(exe_dir));
     let package_name = package.file_name().unwrap();
-    assert!(package_name.to_string_lossy().starts_with("PC-Backup-"));
+    let (prefix, suffix) = package_name.to_str().unwrap().rsplit_once('_').unwrap();
+    let (host, stamp) = prefix.rsplit_once('_').unwrap();
+    let (date, time) = stamp.split_once('-').unwrap();
+    assert!(!host.is_empty());
+    for (digits, width) in [(date, 8), (time, 6), (suffix, 6)] {
+        assert_eq!(digits.len(), width);
+        assert!(digits.bytes().all(|c| c.is_ascii_digit()));
+    }
     assert!(!exe_entries_before.iter().any(|name| name == package_name));
     let mut expected_entries = exe_entries_before;
     expected_entries.push(package_name.to_owned());

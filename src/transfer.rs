@@ -223,7 +223,7 @@ fn validate(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn validate_name(name: &OsStr) -> io::Result<()> {
+pub(crate) fn validate_name(name: &OsStr) -> io::Result<()> {
     let text = name.to_string_lossy();
     let base = text
         .split('.')
@@ -259,6 +259,10 @@ struct Ancestor {
     path: PathBuf,
     id: Option<(u64, u64)>,
     _guard: File,
+}
+
+pub(crate) fn pin_output_directory(path: &Path) -> io::Result<impl Drop> {
+    directory_chain(path, true)
 }
 
 fn directory_chain(path: &Path, create: bool) -> io::Result<Vec<Ancestor>> {
@@ -371,9 +375,14 @@ pub fn check_separate(source: &Path, destination: &Path) -> Result<(), String> {
 }
 
 fn is_run_name(name: &OsStr) -> bool {
+    let Some(name) = name.to_str() else {
+        return false;
+    };
+    if crate::naming::is_modern_run_name(name) {
+        return true;
+    }
     let Some((time, sequence)) = name
-        .to_str()
-        .and_then(|s| s.strip_prefix("PC-Backup-"))
+        .strip_prefix("PC-Backup-")
         .and_then(|s| s.split_once('-'))
     else {
         return false;
@@ -869,12 +878,14 @@ mod tests {
             } else {
                 src.join("換機工具")
             };
-            let package = root.join("PC-Backup-1000000000002-000");
-            let old = root.join("PC-Backup-1000000000001-000");
-            let similar = root.join("PC-Backup-1000000000000-000");
-            let elsewhere = src.join("案件/PC-Backup-1000000000001-000");
+            let package = root.join("測試_主機_20261204-160002_000123");
+            let old = root.join("測試_主機_20261204-160001_456789");
+            let legacy = root.join("PC-Backup-1000000000001-000");
+            let similar = root.join("測試_主機_20261204-160000_012345");
+            let elsewhere = src.join("案件/測試_主機_20261204-160001_456789");
             write_run_markers(&package);
             write_run_markers(&old);
+            write_run_markers(&legacy);
             write_run_markers(&elsewhere);
             fs::create_dir_all(&similar).unwrap();
             fs::write(similar.join("普通文件"), b"keep").unwrap();
@@ -899,10 +910,47 @@ mod tests {
                     "{path:?}"
                 );
             }
-            for path in [&old, &package] {
+            for path in [&old, &legacy, &package] {
                 assert!(!copied.join(path.strip_prefix(&src).unwrap()).exists());
             }
         }
+    }
+
+    #[test]
+    fn repeat_backup_excludes_previous_package_inside_source() {
+        let temp = tempdir().unwrap();
+        let source = temp.path().join("桌面");
+        let destination = source.join("備份工具");
+        fs::create_dir_all(&destination).unwrap();
+        let document = source.join("合成文件.txt");
+        fs::write(&document, b"first version").unwrap();
+        let folders = [("desktop".to_owned(), source)];
+        let backup = || {
+            crate::backup_folders(&destination, &folders, &AtomicBool::new(false), &mut |_| {})
+                .unwrap()
+        };
+
+        let first = backup();
+        fs::write(&document, b"second version").unwrap();
+        let second = backup();
+        assert_ne!(first, second);
+        for (package, expected) in [
+            (&first, &b"first version"[..]),
+            (&second, &b"second version"[..]),
+        ] {
+            assert_eq!(package.parent(), Some(destination.as_path()));
+            assert!(crate::naming::is_modern_run_name(
+                package.file_name().unwrap().to_str().unwrap()
+            ));
+            assert_eq!(crate::read_manifest(package).unwrap().status, "complete");
+            assert_eq!(
+                fs::read(package.join("Data/desktop/合成文件.txt")).unwrap(),
+                expected
+            );
+        }
+        let copied = second.join("Data/desktop/備份工具");
+        assert!(!copied.join(first.file_name().unwrap()).exists());
+        assert!(!copied.join(second.file_name().unwrap()).exists());
     }
 
     #[test]
