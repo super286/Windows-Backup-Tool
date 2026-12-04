@@ -209,6 +209,52 @@ mod platform {
         Ok((index != 0).then_some((info.dwVolumeSerialNumber as u64, index)))
     }
 
+    pub(super) fn apply_visibility(
+        file: &File,
+        source: &fs::Metadata,
+        preserve_hidden: bool,
+    ) -> io::Result<()> {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL, FILE_BASIC_INFO, FileBasicInfo,
+            SetFileInformationByHandle,
+        };
+        let original = file.metadata()?.file_attributes();
+        let hidden = preserve_hidden && source.file_attributes() & FILE_ATTRIBUTE_HIDDEN != 0;
+        if (original & FILE_ATTRIBUTE_HIDDEN != 0) == hidden {
+            return Ok(());
+        }
+        let mut desired = original & !(FILE_ATTRIBUTE_NORMAL | FILE_ATTRIBUTE_HIDDEN);
+        if hidden {
+            desired |= FILE_ATTRIBUTE_HIDDEN;
+        } else if desired == 0 {
+            desired = FILE_ATTRIBUTE_NORMAL;
+        }
+        let basic = FILE_BASIC_INFO {
+            CreationTime: 0,
+            LastAccessTime: 0,
+            LastWriteTime: 0,
+            ChangeTime: 0,
+            FileAttributes: desired,
+        };
+        let ok = unsafe {
+            SetFileInformationByHandle(
+                file.as_raw_handle(),
+                FileBasicInfo,
+                std::ptr::from_ref(&basic).cast(),
+                std::mem::size_of_val(&basic) as u32,
+            )
+        };
+        if ok == 0 {
+            Err(io::Error::other(format!(
+                "無法設定目的檔案的隱藏屬性：{}",
+                io::Error::last_os_error()
+            )))
+        } else {
+            Ok(())
+        }
+    }
+
     pub(super) fn verified_local_size(file: &File, size: u64) -> io::Result<()> {
         use std::os::windows::fs::MetadataExt;
         let meta = file.metadata()?;
@@ -280,6 +326,9 @@ mod platform {
 mod platform {
     use super::*;
     use std::os::unix::fs::MetadataExt;
+    pub(super) fn apply_visibility(_: &File, _: &fs::Metadata, _: bool) -> io::Result<()> {
+        Ok(())
+    }
     pub(super) fn verified_local_size(file: &File, size: u64) -> io::Result<()> {
         if file.metadata()?.len() != size {
             return Err(io::Error::other("目的檔案長度不符"));
@@ -585,6 +634,7 @@ impl Frame {
 }
 
 struct Copier<'a> {
+    preserve_hidden: bool,
     cancel: &'a AtomicBool,
     report: &'a mut dyn FnMut(String),
     last: Option<Instant>,
@@ -671,8 +721,13 @@ impl Copier<'_> {
             if temp.is_none() {
                 input.rewind()?;
                 self.activity("複製", source, 0, len);
-                let mut out =
-                    NamedTempFile::new_in(target.parent().unwrap()).map_err(destination_error)?;
+                // Some SMB servers retain the hidden attribute of dot-prefixed temporary
+                // names after the atomic rename. Use a visible name for file copies.
+                let mut out = tempfile::Builder::new()
+                    .prefix("pc-transfer-")
+                    .suffix(".tmp")
+                    .tempfile_in(target.parent().unwrap())
+                    .map_err(destination_error)?;
                 let mut done = 0u64;
                 loop {
                     self.check_cancel()?;
@@ -702,6 +757,8 @@ impl Copier<'_> {
             self.check_cancel()?;
             match temp.take().unwrap().persist_noclobber(&candidate) {
                 Ok(published) => {
+                    platform::apply_visibility(&published, &metadata, self.preserve_hidden)
+                        .map_err(destination_error)?;
                     platform::verified_local_size(&published, len).map_err(destination_error)?;
                     self.result.copied += 1;
                     self.result.bytes += len;
@@ -886,7 +943,24 @@ pub fn transfer(
     cancel: &AtomicBool,
     report: &mut dyn FnMut(String),
 ) -> TransferReport {
-    transfer_checked(source, destination, Operation::Ordinary, cancel, report)
+    restore_transfer(source, destination, true, cancel, report)
+}
+
+pub(crate) fn restore_transfer(
+    source: &Path,
+    destination: &Path,
+    preserve_hidden: bool,
+    cancel: &AtomicBool,
+    report: &mut dyn FnMut(String),
+) -> TransferReport {
+    transfer_checked(
+        source,
+        destination,
+        Operation::Ordinary,
+        preserve_hidden,
+        cancel,
+        report,
+    )
 }
 
 pub fn backup_transfer(
@@ -913,6 +987,7 @@ pub fn backup_transfer(
             root: output_root,
             package,
         },
+        true,
         cancel,
         report,
     )
@@ -935,6 +1010,7 @@ pub fn transfer_manual(
         &package.join(area),
         destination,
         Operation::Manual(package),
+        true,
         cancel,
         report,
     )
@@ -944,10 +1020,12 @@ fn transfer_checked(
     source: &Path,
     destination: &Path,
     operation: Operation<'_>,
+    preserve_hidden: bool,
     cancel: &AtomicBool,
     report: &mut dyn FnMut(String),
 ) -> TransferReport {
     let mut copier = Copier {
+        preserve_hidden,
         cancel,
         report,
         last: None,
@@ -978,6 +1056,70 @@ mod tests {
     fn copy(a: &Path, b: &Path) -> TransferReport {
         transfer(a, b, &AtomicBool::new(false), &mut |_| {})
     }
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires PC_TRANSFER_NAS_QA_FOLDER pointing to a writable SMB test share"]
+    fn source_visibility_round_trips_through_smb_and_legacy_restore_ignores_hidden() {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_HIDDEN;
+        let root = std::env::var_os("PC_TRANSFER_NAS_QA_FOLDER").expect("SMB test share");
+        let share = tempfile::Builder::new()
+            .prefix("visibility-")
+            .tempdir_in(root)
+            .unwrap();
+        let local = tempdir().unwrap();
+        let source = local.path().join("source");
+        let restored = local.path().join("restored");
+        let legacy = local.path().join("legacy");
+        let existing = local.path().join("existing");
+        fs::create_dir(&source).unwrap();
+        fs::create_dir(&existing).unwrap();
+        let visible = "普通檔案.txt";
+        let hidden = "隱藏檔案.txt";
+        let contents = b"sample file";
+        fs::write(source.join(visible), contents).unwrap();
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .attributes(FILE_ATTRIBUTE_HIDDEN)
+            .open(source.join(hidden))
+            .unwrap();
+        file.write_all(contents).unwrap();
+        drop(file);
+        let flags =
+            |dir: &Path, name: &str| fs::metadata(dir.join(name)).unwrap().file_attributes();
+        let check = |dir: &Path, expect_hidden: bool| {
+            assert_eq!(fs::read(dir.join(visible)).unwrap(), contents);
+            assert_eq!(fs::read(dir.join(hidden)).unwrap(), contents);
+            let checked = [flags(dir, visible), flags(dir, hidden)];
+            println!("{}: attributes {checked:x?}", dir.display());
+            assert_eq!(checked[0] & FILE_ATTRIBUTE_HIDDEN, 0);
+            assert_eq!(checked[1] & FILE_ATTRIBUTE_HIDDEN != 0, expect_hidden);
+        };
+        check(&source, true);
+        let result = copy(&source, share.path());
+        assert!(result.errors.is_empty(), "{result:?}");
+        check(share.path(), true);
+
+        for (target, preserve_hidden) in [(&restored, true), (&legacy, false)] {
+            let result = restore_transfer(
+                share.path(),
+                target,
+                preserve_hidden,
+                &AtomicBool::new(false),
+                &mut |_| {},
+            );
+            assert!(result.errors.is_empty(), "{result:?}");
+            check(target, preserve_hidden);
+        }
+
+        fs::write(existing.join(hidden), contents).unwrap();
+        let result = copy(share.path(), &existing);
+        assert!(result.errors.is_empty(), "{result:?}");
+        assert_eq!(result.identical, 1);
+        check(&existing, false);
+    }
+
     fn write_run_markers(path: &Path) {
         fs::create_dir_all(path).unwrap();
         fs::write(path.join("backup-session.lock"), b"").unwrap();

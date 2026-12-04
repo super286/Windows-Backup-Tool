@@ -981,11 +981,16 @@ fn open(restore: bool) -> Result<(), String> {
         let button = WS_TABSTOP | BS_PUSHBUTTON as u32;
         if !restore {
             control(window, HEADING, "STATIC", "通用 Windows 備份工具", 0)?;
+            let access = match pc_transfer::current_process_elevated() {
+                Ok(true) => "系統管理員",
+                Ok(false) => "一般使用者",
+                Err(_) => "權限未確認",
+            };
             control(
                 window,
                 SCOPE,
                 "STATIC",
-                "開始後會先建立 drive_C、drive_D，可在書籤及個人檔案備份期間同步補件。",
+                &format!("執行身分：{access}。備份書籤、個人檔案及印表機；開始後可同步補件。"),
                 0,
             )?;
         }

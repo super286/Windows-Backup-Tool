@@ -32,12 +32,37 @@ use windows_sys::Win32::{
     UI::WindowsAndMessaging::{GetShellWindow, GetWindowThreadProcessId},
 };
 
-fn process_user_sid(process: HANDLE) -> io::Result<Vec<u8>> {
+fn process_token(process: HANDLE) -> io::Result<OwnedHandle> {
     let mut raw_token = ptr::null_mut();
     if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut raw_token) } == 0 {
         return Err(io::Error::last_os_error());
     }
-    let token = unsafe { OwnedHandle::from_raw_handle(raw_token) };
+    Ok(unsafe { OwnedHandle::from_raw_handle(raw_token) })
+}
+
+/// True when this process has an elevated token, including a prior Run as administrator.
+pub fn current_process_elevated() -> Result<bool, String> {
+    use windows_sys::Win32::Security::{TOKEN_ELEVATION, TokenElevation};
+    let token = process_token(unsafe { GetCurrentProcess() }).map_err(|e| e.to_string())?;
+    let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
+    let mut bytes = 0;
+    if unsafe {
+        GetTokenInformation(
+            token.as_raw_handle(),
+            TokenElevation,
+            (&mut elevation as *mut TOKEN_ELEVATION).cast(),
+            mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut bytes,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error().to_string());
+    }
+    Ok(elevation.TokenIsElevated != 0)
+}
+
+fn process_user_sid(process: HANDLE) -> io::Result<Vec<u8>> {
+    let token = process_token(process)?;
     let mut bytes = 0;
     unsafe {
         GetTokenInformation(
@@ -315,6 +340,14 @@ pub fn machine_summary() -> String {
     let mut lines = vec![
         format!("電腦名稱：{}", computer_name().unwrap_or_else(unavailable)),
         format!("使用者帳號：{}", account_name().unwrap_or_else(unavailable)),
+        format!(
+            "執行權限：{}",
+            match current_process_elevated() {
+                Ok(true) => "系統管理員".into(),
+                Ok(false) => "一般使用者".into(),
+                Err(error) => unavailable(error),
+            }
+        ),
         format!("擷取時間（來源電腦當地時間）：{}", local_timestamp()),
     ];
     match network_snapshot() {

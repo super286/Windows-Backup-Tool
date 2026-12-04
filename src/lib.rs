@@ -2,6 +2,8 @@
 pub mod bookmarks;
 mod naming;
 mod platform;
+pub mod printers;
+pub use platform::{check_interactive_identity, current_process_elevated};
 pub mod transfer;
 
 use serde::{Deserialize, Serialize};
@@ -14,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tempfile::NamedTempFile;
-use transfer::{TransferReport, check_separate, transfer};
+use transfer::{TransferReport, check_separate};
 
 const MANIFEST: &str = "backup-manifest.json";
 const BACKUP_RESULT: &str = "backup-result.txt";
@@ -40,11 +42,16 @@ struct Folder {
 #[derive(Serialize, Deserialize)]
 struct Manifest {
     format_version: u32,
+    // Older SMB backups may have marked every copied file hidden.
+    #[serde(default)]
+    preserves_hidden_files: bool,
     computer: String,
     status: String,
     folders: Vec<Folder>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     bookmarks: Vec<bookmarks::BookmarkExport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    printers: Option<printers::PrinterBackup>,
 }
 
 fn label(id: &str) -> Result<&'static str, String> {
@@ -162,10 +169,13 @@ fn new_package(
     }
     Err("無法建立獨立的備份資料夾".into())
 }
+type PrinterExporter = fn(&Path, &AtomicBool, &mut dyn FnMut(String)) -> printers::PrinterBackup;
+
 fn run_backup(
     destination: &Path,
     roots: &[(String, Result<PathBuf, String>)],
     browser_roots: Result<&[(String, PathBuf)], String>,
+    printer_exporter: Option<PrinterExporter>,
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(String),
     manual_ready: &mut dyn FnMut(&Path),
@@ -192,8 +202,10 @@ fn run_backup(
             .map_err(|e| e.to_string())?;
         let mut m = Manifest {
             format_version: 1,
+            preserves_hidden_files: true,
             computer,
             bookmarks: Vec::new(),
+            printers: None,
             status: "running".into(),
             folders: roots
                 .iter()
@@ -242,6 +254,7 @@ fn run_backup(
         log.flush().map_err(ioerr)?;
         write_manifest(&package, &m)?;
         let mut skipped_by_cancel = false;
+        let mut destination_failed = false;
         for (i, (_, root)) in roots.iter().enumerate() {
             if cancel.load(Ordering::Relaxed) {
                 skipped_by_cancel = true;
@@ -302,16 +315,38 @@ fn run_backup(
             log.flush().map_err(ioerr)?;
             write_manifest(&package, &m)?;
             if result.destination_failed {
+                destination_failed = true;
                 break;
             }
+        }
+        if let Some(export) = printer_exporter {
+            let report = if destination_failed || cancel.load(Ordering::Relaxed) {
+                let (status, detail) = if destination_failed {
+                    ("failed", "目的地無法繼續寫入，印表機階段未執行。")
+                } else {
+                    ("cancelled", "已取消，印表機階段未執行。")
+                };
+                printers::PrinterBackup {
+                    status: status.into(),
+                    printer_count: 0,
+                    inventory: None,
+                    detail: detail.into(),
+                }
+            } else {
+                progress("備份印表機設定與驅動程式".into());
+                export(&package, cancel, progress)
+            };
+            m.printers = Some(report);
         }
         m.status = if skipped_by_cancel
             || m.folders.iter().any(|x| x.status == "cancelled")
             || m.bookmarks.iter().any(|b| b.status == "cancelled")
+            || m.printers.as_ref().is_some_and(|p| p.status == "cancelled")
         {
             "cancelled"
         } else if m.folders.iter().all(|x| x.status == "complete")
             && m.bookmarks.iter().all(bookmark_completed)
+            && m.printers.as_ref().is_none_or(|p| p.status == "complete")
         {
             "complete"
         } else {
@@ -337,8 +372,16 @@ pub fn backup_folders(
         .iter()
         .map(|(id, p)| (id.clone(), Ok(p.clone())))
         .collect::<Vec<_>>();
-    run_backup(destination, &roots, Ok(&[]), cancel, progress, &mut |_| {})
-        .map(|result| result.directory)
+    run_backup(
+        destination,
+        &roots,
+        Ok(&[]),
+        None,
+        cancel,
+        progress,
+        &mut |_| {},
+    )
+    .map(|result| result.directory)
 }
 
 fn bookmark_completed(item: &bookmarks::BookmarkExport) -> bool {
@@ -448,6 +491,9 @@ fn backup_completion(package: &Path, m: &Manifest) -> Result<BackupCompletion, S
     for b in &m.bookmarks {
         write!(message, "\r\n  {}", bookmark_summary(b)).unwrap();
     }
+    if let Some(report) = &m.printers {
+        write!(message, "\r\n{}", report.summary()).unwrap();
+    }
     write!(
         message,
         "\r\n備份資料夾：{}\r\n結果紀錄：{}\r\ndrive_C、drive_D 的人工複製可獨立進行。完成狀態和統計僅涵蓋自動備份。",
@@ -491,6 +537,7 @@ pub fn backup_outcome_with_ready(
         destination,
         &system_folders(),
         browsers.as_deref().map_err(Clone::clone),
+        Some(printers::backup_printers),
         cancel,
         progress,
         manual_ready,
@@ -534,6 +581,12 @@ pub fn preview_options(package: &Path) -> Result<RestorePreview, String> {
         folder_ids.push(f.id);
     }
     text.push_str("舊機 IP 詳見 SOURCE_MACHINE_INFO.txt。人工 C、D 可指定目錄或自行處理。");
+    if let Some(report) = &m.printers {
+        write!(text, "\r\n{}", report.summary()).unwrap();
+        if report.inventory.is_some() && report.printer_count > 0 {
+            text.push_str("\r\n如需安裝印表機，請依備份內 Printers 的對照資料在新機處理。");
+        }
+    }
     Ok(RestorePreview { text, folder_ids })
 }
 
@@ -644,7 +697,13 @@ fn run_restore(
         {
             Some(Ok(p)) => {
                 progress(format!("還原 {name} → {}", p.display()));
-                let r = transfer(&package.join(&item.directory), p, cancel, progress);
+                let r = transfer::restore_transfer(
+                    &package.join(&item.directory),
+                    p,
+                    m.preserves_hidden_files,
+                    cancel,
+                    progress,
+                );
                 if record(name, p, r, Some((item.files, item.bytes))) {
                     destination_failed = true;
                     break;
@@ -833,6 +892,104 @@ mod backup_workflow_tests {
     }
 
     #[test]
+    fn only_backups_that_record_hidden_files_restore_their_hidden_attribute() {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_HIDDEN;
+        let disk = tempfile::tempdir().unwrap();
+        let docs = disk.path().join("documents");
+        fs::create_dir(&docs).unwrap();
+        File::options()
+            .write(true)
+            .create_new(true)
+            .attributes(FILE_ATTRIBUTE_HIDDEN)
+            .open(docs.join("example.txt"))
+            .unwrap()
+            .write_all(b"example")
+            .unwrap();
+        let cancel = AtomicBool::new(false);
+        let done = run_backup(
+            &disk.path().join("backup"),
+            &[("documents".into(), Ok(docs))],
+            Ok(&[]),
+            None,
+            &cancel,
+            &mut |_| {},
+            &mut |_| {},
+        )
+        .unwrap();
+        let manifest = done.directory.join(MANIFEST);
+        let mut json: serde_json::Value =
+            serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+        assert_eq!(json["preserves_hidden_files"], true);
+        for (target, hidden) in [("new", true), ("legacy", false)] {
+            if !hidden {
+                json.as_object_mut()
+                    .unwrap()
+                    .remove("preserves_hidden_files");
+                fs::write(&manifest, serde_json::to_vec(&json).unwrap()).unwrap();
+            }
+            let restored = disk.path().join(target);
+            let summary = restore_folders(
+                &done.directory,
+                &[("documents".into(), restored.clone())],
+                None,
+                None,
+                &cancel,
+                &mut |_| {},
+            )
+            .unwrap();
+            assert!(summary.contains("本次選取項目：完成"));
+            let file = restored.join("example.txt");
+            assert_eq!(fs::read(&file).unwrap(), b"example");
+            assert_eq!(
+                fs::metadata(&file).unwrap().file_attributes() & FILE_ATTRIBUTE_HIDDEN != 0,
+                hidden
+            );
+        }
+    }
+
+    #[test]
+    fn printer_failure_is_reported_and_completed_documents_can_be_restored() {
+        let disk = tempfile::tempdir().unwrap();
+        let docs = disk.path().join("documents");
+        fs::create_dir(&docs).unwrap();
+        fs::write(docs.join("file.txt"), b"kept").unwrap();
+        let result = run_backup(
+            &disk.path().join("backup"),
+            &[("documents".into(), Ok(docs))],
+            Ok(&[]),
+            Some(|_, _, _| printers::PrinterBackup {
+                status: "partial".into(),
+                printer_count: 1,
+                inventory: Some("Printers/inventory.json".into()),
+                detail: "測試驅動套件無法匯出".into(),
+            }),
+            &AtomicBool::new(false),
+            &mut |_| {},
+            &mut |_| {},
+        )
+        .unwrap();
+        let log =
+            assert_backup_ending(&result, BackupStatus::Partial, "備份已結束，部分項目未完成");
+        assert!(log.contains("測試驅動套件無法匯出"));
+        let m = read_manifest(&result.directory).unwrap();
+        assert_eq!(m.printers.unwrap().status, "partial");
+        assert_eq!(m.folders[0].status, "complete");
+        let target = disk.path().join("new-profile");
+        let summary = restore_folders(
+            &result.directory,
+            &[("documents".into(), target.clone())],
+            None,
+            None,
+            &AtomicBool::new(false),
+            &mut |_| {},
+        )
+        .unwrap();
+        assert!(summary.contains("本次選取項目：完成"));
+        assert_eq!(fs::read(target.join("file.txt")).unwrap(), b"kept");
+    }
+
+    #[test]
     fn completed_backup_reports_the_committed_outcome() {
         let tmp = tempfile::tempdir().unwrap();
         let documents = tmp.path().join("documents");
@@ -842,6 +999,7 @@ mod backup_workflow_tests {
             &tmp.path().join("out"),
             &[("documents".into(), Ok(documents))],
             Ok(&[]),
+            None,
             &AtomicBool::new(false),
             &mut |_| {},
             &mut |_| {},
@@ -915,6 +1073,7 @@ mod backup_workflow_tests {
                 &destination,
                 &[("documents".into(), Ok(documents))],
                 Ok(&[]),
+                None,
                 &cancel,
                 &mut |event| {
                     if event.starts_with("開始處理") {
@@ -976,6 +1135,7 @@ mod backup_workflow_tests {
             &tmp.path().join("out"),
             &[("documents".into(), Err("來源無法讀取".into()))],
             Ok(&[]),
+            None,
             &cancel,
             &mut |event| {
                 if event.starts_with("備份 1/1") {
@@ -1008,6 +1168,7 @@ mod backup_workflow_tests {
                 ("desktop".into(), Ok(tmp.path().join("desktop"))),
             ],
             Ok(&[("Chrome".into(), tmp.path().join("chrome"))]),
+            None,
             &AtomicBool::new(true),
             &mut |_| {},
             &mut |package| {
@@ -1038,6 +1199,7 @@ mod backup_workflow_tests {
             &destination,
             &[("documents".into(), Ok(tmp.path().join("documents")))],
             Ok(&[]),
+            None,
             &AtomicBool::new(false),
             &mut |_| {
                 let package = fs::read_dir(&destination).unwrap().next().unwrap().unwrap();
@@ -1117,6 +1279,7 @@ mod backup_workflow_tests {
             &tmp.path().join("out"),
             &local,
             Ok(&browsers),
+            None,
             &AtomicBool::new(false),
             &mut |event| {
                 if event.starts_with("備份 1/1") {
