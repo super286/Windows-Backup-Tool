@@ -168,6 +168,7 @@ fn run_backup(
     browser_roots: Result<&[(String, PathBuf)], String>,
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(String),
+    manual_ready: &mut dyn FnMut(&Path),
 ) -> Result<BackupCompletion, String> {
     check_ids(roots)?;
     let roots = roots
@@ -183,6 +184,12 @@ fn run_backup(
     let computer = platform::computer_name().unwrap_or_else(|_| "PC".into());
     let package = new_package(destination, &roots, &computer)?;
     let action = || -> Result<BackupCompletion, String> {
+        let _session = File::options()
+            .write(true)
+            .create_new(true)
+            .share_mode(0)
+            .open(package.join("backup-session.lock"))
+            .map_err(|e| e.to_string())?;
         let mut m = Manifest {
             format_version: 1,
             computer,
@@ -201,17 +208,12 @@ fn run_backup(
                 })
                 .collect(),
         };
-        let _session = File::options()
-            .write(true)
-            .create_new(true)
-            .share_mode(0)
-            .open(package.join("backup-session.lock"))
-            .map_err(|e| e.to_string())?;
         write_manifest(&package, &m)?;
         let ioerr = |e: std::io::Error| e.to_string();
-        for d in ["Data", "drive_C", "drive_D"] {
+        for d in ["drive_C", "drive_D", "Data"] {
             fs::create_dir(package.join(d)).map_err(ioerr)?
         }
+        manual_ready(&package);
         progress("擷取來源電腦名稱與網路資訊".into());
         fs::write(
             package.join("SOURCE_MACHINE_INFO.txt"),
@@ -335,7 +337,8 @@ pub fn backup_folders(
         .iter()
         .map(|(id, p)| (id.clone(), Ok(p.clone())))
         .collect::<Vec<_>>();
-    run_backup(destination, &roots, Ok(&[]), cancel, progress).map(|result| result.directory)
+    run_backup(destination, &roots, Ok(&[]), cancel, progress, &mut |_| {})
+        .map(|result| result.directory)
 }
 
 fn bookmark_completed(item: &bookmarks::BookmarkExport) -> bool {
@@ -418,9 +421,12 @@ fn backup_completion(package: &Path, m: &Manifest) -> Result<BackupCompletion, S
         .iter()
         .filter(|b| !bookmark_completed(b))
         .count();
+    let heading = match status {
+        BackupStatus::Complete => "自動備份完成",
+        _ => status.heading(),
+    };
     let mut message = format!(
-        "{}\r\n未完成的資料夾：{} 個（共 {} 個）",
-        status.heading(),
+        "{heading}\r\n未完成的資料夾：{} 個（共 {} 個）",
         incomplete.len(),
         m.folders.len()
     );
@@ -444,7 +450,7 @@ fn backup_completion(package: &Path, m: &Manifest) -> Result<BackupCompletion, S
     }
     write!(
         message,
-        "\r\n備份資料夾：{}\r\n結果紀錄：{}\r\n可另行補放 drive_C、drive_D。",
+        "\r\n備份資料夾：{}\r\n結果紀錄：{}\r\ndrive_C、drive_D 的人工複製可獨立進行。完成狀態和統計僅涵蓋自動備份。",
         absolute.display(),
         absolute.join(BACKUP_RESULT).display()
     )
@@ -462,6 +468,18 @@ pub fn backup_outcome(
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(String),
 ) -> Result<BackupCompletion, String> {
+    backup_outcome_with_ready(destination, cancel, progress, &mut |_| {})
+}
+
+/// Runs the automatic backup and calls `manual_ready` with the package path
+/// once both manual directories exist and the running session is protected.
+/// Manual copies can proceed independently of the automatic backup.
+pub fn backup_outcome_with_ready(
+    destination: &Path,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(String),
+    manual_ready: &mut dyn FnMut(&Path),
+) -> Result<BackupCompletion, String> {
     platform::check_interactive_identity()?;
     let browsers = platform::known_folder("local_app_data").map(|p| {
         vec![
@@ -475,6 +493,7 @@ pub fn backup_outcome(
         browsers.as_deref().map_err(Clone::clone),
         cancel,
         progress,
+        manual_ready,
     )
 }
 
@@ -825,14 +844,128 @@ mod backup_workflow_tests {
             Ok(&[]),
             &AtomicBool::new(false),
             &mut |_| {},
+            &mut |_| {},
         )
         .unwrap();
 
         assert_eq!(read_manifest(&done.directory).unwrap().status, "complete");
-        let log = assert_backup_ending(&done, BackupStatus::Complete, "備份完成");
+        let log = assert_backup_ending(&done, BackupStatus::Complete, "自動備份完成");
         assert!(log.contains("文件　完成　1 個檔案"));
         assert!(done.message.contains("未完成的資料夾：0 個（共 1 個）"));
         assert!(done.message.contains("書籤問題：0 項"));
+        assert!(
+            done.message
+                .contains("drive_C、drive_D 的人工複製可獨立進行")
+        );
+    }
+
+    #[test]
+    fn manual_copies_during_automatic_backup_are_preserved_and_restorable() {
+        use std::sync::mpsc::channel;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let documents = tmp.path().join("documents");
+        fs::create_dir(&documents).unwrap();
+        let automatic_bytes = b"automatic";
+        fs::write(documents.join("note"), automatic_bytes).unwrap();
+        // Exercise exclusion of the active package even when it lies under the source.
+        let destination = documents.join("out");
+        let restore_c = tmp.path().join("restore-c");
+        let restore_d = tmp.path().join("restore-d");
+        let manual_files = [
+            ("drive_C", b"manual C".as_slice(), restore_c.as_path()),
+            (
+                "drive_D",
+                b"different manual D".as_slice(),
+                restore_d.as_path(),
+            ),
+        ];
+        let relative_file = Path::new("nested/deeper/note");
+        let cancel = AtomicBool::new(false);
+        let timeout = Duration::from_secs(10);
+        let (ready_tx, ready_rx) = channel::<PathBuf>();
+        let (copy_tx, copy_rx) = channel();
+        let (written_tx, written_rx) = channel();
+        let mut ready_calls = 0;
+
+        let done = std::thread::scope(|scope| {
+            let writer = scope.spawn(move || {
+                let package = ready_rx.recv_timeout(timeout).unwrap();
+                copy_rx.recv_timeout(timeout).unwrap();
+                for (drive, bytes, _) in manual_files {
+                    let file = package.join(drive).join(relative_file);
+                    fs::create_dir_all(file.parent().unwrap()).unwrap();
+                    fs::write(file, bytes).unwrap();
+                }
+                let early = restore_folders_selected(
+                    &package,
+                    &[],
+                    &[],
+                    Some(manual_files[0].2),
+                    Some(manual_files[1].2),
+                    &AtomicBool::new(false),
+                    &mut |_| {},
+                );
+                assert!(matches!(early, Err(error) if error.contains("備份仍在執行")));
+                assert!(manual_files.iter().all(|(_, _, target)| !target.exists()));
+                written_tx.send(()).unwrap();
+            });
+
+            let done = run_backup(
+                &destination,
+                &[("documents".into(), Ok(documents))],
+                Ok(&[]),
+                &cancel,
+                &mut |event| {
+                    if event.starts_with("開始處理") {
+                        copy_tx.send(()).unwrap();
+                        written_rx.recv_timeout(timeout).unwrap();
+                    }
+                },
+                &mut |package| {
+                    ready_calls += 1;
+                    assert_eq!(ready_calls, 1);
+                    assert!(manual_files.iter().all(|(drive, _, _)| package.join(drive).is_dir()));
+                    assert!(!package.join("SOURCE_MACHINE_INFO.txt").exists());
+                    assert!(matches!(read_manifest(package), Err(error) if error.contains("備份仍在執行")));
+                    ready_tx.send(package.to_owned()).unwrap();
+                },
+            )
+            .unwrap();
+            writer.join().unwrap();
+            done
+        });
+
+        assert_eq!(ready_calls, 1);
+        assert!(done.complete);
+        let m = read_manifest(&done.directory).unwrap();
+        assert_eq!(m.folders[0].files, 1);
+        assert_eq!(m.folders[0].bytes, automatic_bytes.len() as u64);
+        assert_eq!(
+            fs::read(done.directory.join("Data/documents/note")).unwrap(),
+            automatic_bytes
+        );
+        for (drive, bytes, _) in manual_files {
+            assert_eq!(
+                fs::read(done.directory.join(drive).join(relative_file)).unwrap(),
+                bytes
+            );
+        }
+
+        let restored = restore_folders_selected(
+            &done.directory,
+            &[],
+            &[],
+            Some(&restore_c),
+            Some(&restore_d),
+            &cancel,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert!(restored.complete, "{}", restored.message);
+        for (_, bytes, target) in manual_files {
+            assert_eq!(fs::read(target.join(relative_file)).unwrap(), bytes);
+        }
     }
 
     #[test]
@@ -849,6 +982,7 @@ mod backup_workflow_tests {
                     cancel.store(true, Ordering::Relaxed);
                 }
             },
+            &mut |_| {},
         )
         .unwrap();
 
@@ -866,6 +1000,7 @@ mod backup_workflow_tests {
     #[test]
     fn cancelled_backup_lists_unstarted_folders_and_cancelled_bookmarks() {
         let tmp = tempfile::tempdir().unwrap();
+        let mut ready_package = None;
         let done = run_backup(
             &tmp.path().join("out"),
             &[
@@ -875,9 +1010,15 @@ mod backup_workflow_tests {
             Ok(&[("Chrome".into(), tmp.path().join("chrome"))]),
             &AtomicBool::new(true),
             &mut |_| {},
+            &mut |package| {
+                assert!(ready_package.replace(package.to_owned()).is_none());
+                assert!(package.join("drive_C").is_dir());
+                assert!(package.join("drive_D").is_dir());
+            },
         )
         .unwrap();
 
+        assert_eq!(ready_package.as_deref(), Some(done.directory.as_path()));
         let m = read_manifest(&done.directory).unwrap();
         assert_eq!(m.status, "cancelled");
         assert!(m.folders.iter().all(|item| item.status == "pending"));
@@ -902,6 +1043,7 @@ mod backup_workflow_tests {
                 let package = fs::read_dir(&destination).unwrap().next().unwrap().unwrap();
                 fs::create_dir(package.path().join(BACKUP_RESULT)).unwrap();
             },
+            &mut |_| {},
         );
 
         assert!(result.is_err());
@@ -991,6 +1133,7 @@ mod backup_workflow_tests {
                     });
                 }
             },
+            &mut |_| {},
         )
         .unwrap();
         assert!(
