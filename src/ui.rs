@@ -26,7 +26,10 @@ const MANUAL_D: i32 = 103;
 const BROWSE: i32 = 201;
 const BROWSE_C: i32 = 202;
 const BROWSE_D: i32 = 203;
-const PREVIEW: i32 = 301;
+const ADJUST: i32 = 301;
+const SELECTION: i32 = 403;
+const PREVIEW_TIMER: usize = 2;
+const SELECTION_TIMER: usize = 3;
 const START: i32 = 302;
 const CANCEL: i32 = 303;
 const OPEN_FOLDER: i32 = 304;
@@ -55,6 +58,13 @@ const KEEP_NAME: i32 = 610;
 const NAME_SETTINGS: i32 = 611;
 const ACTION: u32 = WM_APP + 1;
 const CLOSE_REQUEST: usize = 0xffff;
+
+type PrinterJob = fn(
+    &Path,
+    &[String],
+    &AtomicBool,
+    &mut dyn FnMut(String),
+) -> Result<pc_transfer::RestoreCompletion, String>;
 
 fn wide(value: impl AsRef<OsStr>) -> Vec<u16> {
     value.as_ref().encode_wide().chain(Some(0)).collect()
@@ -211,18 +221,13 @@ fn control(window: HWND, id: i32, kind: &str, name: &str, styles: u32) -> Result
     }
 }
 
-// Dedicated printer windows never create personal restore controls.
-fn printer_only(window: HWND) -> bool {
-    unsafe { !GetDlgItem(window, PREVIEW).is_null() && GetDlgItem(window, START).is_null() }
-}
-
 fn layout(window: HWND) {
     unsafe {
         let mut rect: RECT = zeroed();
         GetClientRect(window, &mut rect);
         let w = rect.right;
         let h = rect.bottom;
-        let restore = !GetDlgItem(window, PREVIEW).is_null();
+        let restore = !GetDlgItem(window, ADJUST).is_null();
         let move_to = |id, x, y, width, height| {
             let child = GetDlgItem(window, id);
             if !child.is_null() {
@@ -257,66 +262,64 @@ fn layout(window: HWND) {
         move_to(CAPTION, 16, 14, w - 32, 22);
         move_to(PACKAGE, 16, 39, w - 125, 29);
         move_to(BROWSE, w - 101, 38, 85, 31);
-        if printer_only(window) {
-            let list_height = ((h - 200) / 2).max(72);
-            move_to(printer_list::LABEL, 16, 81, w - 32, 22);
-            move_to(printer_list::LIST, 16, 105, w - 32, list_height);
-            printer_list::widths(GetDlgItem(window, printer_list::LIST), w - 32);
-            let y = 117 + list_height;
-            move_to(STATUS, 16, y, w - 32, 23);
-            move_to(OUTPUT, 16, y + 26, w - 32, (h - y - 85).max(38));
-            move_to(PREVIEW, 16, h - 47, 123, 32);
-            move_to(printer_list::INSTALL, w - 285, h - 47, 155, 32);
-            move_to(CANCEL, w - 119, h - 47, 103, 32);
-            return;
+        let expanded = checked(window, ADJUST);
+        let has_printers = expanded && printer_list::count(window) != 0;
+        let show = |id, on| {
+            ShowWindow(GetDlgItem(window, id), if on { SW_SHOWNA } else { SW_HIDE });
+        };
+        for id in [
+            C_LABEL,
+            D_LABEL,
+            MANUAL_C,
+            MANUAL_D,
+            BROWSE_C,
+            BROWSE_D,
+            FOLDER_LABEL,
+            NAME_LABEL,
+            KEEP_NAME,
+            NAME_SETTINGS,
+        ]
+        .into_iter()
+        .chain(FOLDERS.iter().map(|t| t.0))
+        {
+            show(id, expanded);
         }
-        for (row, label, edit, button) in [
-            (0, C_LABEL, MANUAL_C, BROWSE_C),
-            (1, D_LABEL, MANUAL_D, BROWSE_D),
-        ] {
-            let y = 78 + row * 35;
-            move_to(label, 16, y + 4, 150, 24);
-            move_to(edit, 174, y, w - 283, 28);
-            move_to(button, w - 101, y - 1, 85, 30);
+        show(printer_list::LABEL, has_printers);
+        show(printer_list::LIST, has_printers);
+        move_to(SELECTION, 16, 80, w - 32, 24);
+        let mut y = 112;
+        if expanded {
+            move_to(FOLDER_LABEL, 16, y, 132, 22);
+            let cell = (w - 158) / 6;
+            for (i, (id, _, _)) in FOLDERS.iter().enumerate() {
+                move_to(*id, 146 + i as i32 * cell, y - 2, cell, 25);
+            }
+            y += 31;
+            for (label, edit, button) in
+                [(C_LABEL, MANUAL_C, BROWSE_C), (D_LABEL, MANUAL_D, BROWSE_D)]
+            {
+                move_to(label, 16, y + 3, 145, 24);
+                move_to(edit, 162, y, w - 280, 26);
+                move_to(button, w - 101, y - 1, 85, 28);
+                y += 32;
+            }
+            move_to(NAME_LABEL, 16, y + 2, 80, 23);
+            move_to(KEEP_NAME, 106, y, 185, 25);
+            move_to(NAME_SETTINGS, 296, y, w - 312, 25);
+            y += 30;
+            if has_printers {
+                let height = ((h - 360) / 2).clamp(55, 155);
+                move_to(printer_list::LABEL, 16, y, w - 32, 21);
+                move_to(printer_list::LIST, 16, y + 22, w - 32, height);
+                printer_list::widths(GetDlgItem(window, printer_list::LIST), w - 32);
+                y += 28 + height;
+            }
         }
-        move_to(FOLDER_LABEL, 16, 159, w - 32, 23);
-        let cell = (w - 32) / 6;
-        for (index, (id, _, _)) in FOLDERS.iter().enumerate() {
-            move_to(*id, 16 + index as i32 * cell, 184, cell, 25);
-        }
-        move_to(NAME_LABEL, 16, 217, w - 32, 23);
-        move_to(KEEP_NAME, 16, 242, 217, 25);
-        move_to(NAME_SETTINGS, 238, 242, w - 254, 25);
-        let has_printers = GetWindowLongW(GetDlgItem(window, printer_list::LIST), GWL_STYLE) as u32
-            & WS_VISIBLE
-            != 0;
-        let mut y = 279;
-        let mut output_x = 16;
-        if has_printers {
-            let (top, width, height) = if h < 560 {
-                output_x = w / 2;
-                (y + 26, output_x - 24, (h - y - 111).max(48))
-            } else {
-                let height = ((h - 465) / 2 + 52).clamp(72, 126);
-                y += height + 28;
-                (279, w - 32, height)
-            };
-            move_to(printer_list::LABEL, 16, top, width, 22);
-            move_to(printer_list::LIST, 16, top + 22, width, height);
-            printer_list::widths(GetDlgItem(window, printer_list::LIST), width);
-        }
-        move_to(STATUS, 16, y, w - 32, 23);
-        move_to(
-            OUTPUT,
-            output_x,
-            y + 26,
-            w - output_x - 16,
-            (h - y - 86).max(38),
-        );
-        move_to(PREVIEW, 16, h - 47, 123, 32);
-        move_to(printer_list::INSTALL, 148, h - 47, 155, 32);
-        move_to(START, w - 242, h - 47, 115, 32);
-        move_to(CANCEL, w - 119, h - 47, 103, 32);
+        move_to(STATUS, 16, y, w - 32, 24);
+        move_to(OUTPUT, 16, y + 25, w - 32, (h - y - 82).max(32));
+        move_to(ADJUST, 16, h - 45, 150, 32);
+        move_to(CANCEL, w - 248, h - 45, 108, 32);
+        move_to(START, w - 128, h - 45, 112, 32);
     }
 }
 
@@ -333,12 +336,11 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, w: WPARAM, l: LPAR
                         BROWSE
                             | BROWSE_C
                             | BROWSE_D
-                            | PREVIEW
+                            | ADJUST
                             | START
                             | CANCEL
                             | FINISH
                             | OPEN_MANUAL
-                            | printer_list::INSTALL
                             | KEEP_NAME
                             | NAME_SETTINGS
                     ) || FOLDERS.iter().any(|(ctrl, _, _)| *ctrl == id))
@@ -356,7 +358,7 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, w: WPARAM, l: LPAR
                 use windows_sys::Win32::UI::Controls::{LVN_ITEMCHANGED, NMHDR};
                 let header = &*(l as *const NMHDR);
                 if header.idFrom == printer_list::LIST as usize && header.code == LVN_ITEMCHANGED {
-                    PostMessageW(window, ACTION, printer_list::LIST as usize, 0);
+                    SetTimer(window, SELECTION_TIMER, 30, None);
                 }
                 0
             }
@@ -389,25 +391,16 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, w: WPARAM, l: LPAR
 }
 
 enum Operation {
-    Preview(PathBuf, Option<Vec<String>>),
-    Printers(PathBuf, Vec<String>),
+    Preview(PathBuf),
     Backup(PathBuf),
-    Restore {
-        package: PathBuf,
-        folders: Vec<String>,
-        name_settings: bool,
-        c: Option<PathBuf>,
-        d: Option<PathBuf>,
-    },
+    Restore(PathBuf, pc_transfer::MigrationSelection),
 }
 
 enum Finished {
     Preview(
         pc_transfer::RestorePreview,
         Result<Vec<PrinterChoice>, String>,
-        Vec<String>,
     ),
-    Printers(pc_transfer::RestoreCompletion),
     Restore(pc_transfer::RestoreCompletion),
     Backup(pc_transfer::BackupCompletion),
 }
@@ -438,6 +431,8 @@ struct App {
     available: Vec<String>,
     job: Option<Job>,
     backup_end: Option<BackupEnd>,
+    printer_job: Option<PrinterJob>,
+    printer_warning: Option<String>,
 }
 
 impl App {
@@ -469,14 +464,30 @@ impl App {
             self.enable(id, idle && self.backup_end != Some(BackupEnd::Complete));
         }
         let path = edit_path(self.window, PACKAGE);
-        self.enable(PREVIEW, idle && path.is_some());
         let preview_valid = path.is_some() && self.previewed == path;
         let can_start = if self.restore {
+            let reading = self.job.as_ref().is_some_and(|j| j.preview.is_some());
+            self.enable(PACKAGE, idle || reading);
+            self.enable(BROWSE, idle || reading);
+            self.enable(ADJUST, idle && preview_valid);
             self.enable(printer_list::LIST, idle && preview_valid);
-            self.enable(
-                printer_list::INSTALL,
-                idle && preview_valid && !printer_list::selected(self.window).is_empty(),
-            );
+            let printer_count = printer_list::checked_count(self.window);
+            let folders = self.selected_folders().len();
+            let manual = [MANUAL_C, MANUAL_D]
+                .iter()
+                .filter(|id| edit_path(self.window, **id).is_some())
+                .count();
+            let selected = folders + printer_count + manual;
+            if preview_valid {
+                let summary = if selected == 0 {
+                    "目前未選取項目。可在「調整還原項目」勾選內容或指定人工補件目的地。".into()
+                } else {
+                    format!(
+                        "已選個人資料夾 {folders} 項　印表機 {printer_count} 台　人工補件 {manual} 區"
+                    )
+                };
+                self.text(SELECTION, summary);
+            }
             for (ctrl, id, _) in FOLDERS {
                 self.enable(
                     ctrl,
@@ -486,11 +497,7 @@ impl App {
             for id in [KEEP_NAME, NAME_SETTINGS] {
                 self.enable(id, idle && preview_valid);
             }
-            preview_valid
-                && (!self.selected_folders().is_empty()
-                    || [MANUAL_C, MANUAL_D]
-                        .iter()
-                        .any(|id| edit_path(self.window, *id).is_some()))
+            preview_valid && selected != 0
         } else {
             path.is_some() && self.backup_end != Some(BackupEnd::Complete)
         };
@@ -501,6 +508,18 @@ impl App {
                 .as_ref()
                 .is_some_and(|j| j.preview.is_none() && !j.cancel.load(Ordering::Relaxed)),
         );
+        if self.restore {
+            unsafe {
+                ShowWindow(
+                    GetDlgItem(self.window, CANCEL),
+                    if self.job.as_ref().is_some_and(|j| j.preview.is_none()) {
+                        SW_SHOWNA
+                    } else {
+                        SW_HIDE
+                    },
+                );
+            }
+        }
         if !self.restore {
             self.enable(
                 OPEN_MANUAL,
@@ -550,16 +569,11 @@ impl App {
         let (send, result) = mpsc::channel();
         let (notify_ready, ready) = mpsc::channel();
         let preview = match &operation {
-            Operation::Preview(p, _) => Some(p.clone()),
+            Operation::Preview(p) => Some(p.clone()),
             _ => None,
         };
-        let name_settings = matches!(
-            &operation,
-            Operation::Restore {
-                name_settings: true,
-                ..
-            }
-        );
+        let name_settings = matches!(&operation, Operation::Restore(_, s) if s.open_name_settings);
+        let printer_job = self.printer_job;
         let launched = std::thread::Builder::new()
             .name("transfer-worker".into())
             .spawn(move || {
@@ -569,25 +583,14 @@ impl App {
                     }
                 };
                 let outcome = match operation {
-                    Operation::Preview(p, requested) => {
-                        let preview = if requested.is_some() {
-                            pc_transfer::preview_printer_package(&p)
+                    Operation::Preview(p) => pc_transfer::preview_options(&p).map(|details| {
+                        let printers = if details.has_printer_inventory {
+                            pc_transfer::printers::printer_choices(&p)
                         } else {
-                            pc_transfer::preview_options(&p)
+                            Ok(Vec::new())
                         };
-                        preview.map(|details| {
-                            let printers = if details.has_printer_inventory {
-                                pc_transfer::printers::printer_choices(&p)
-                            } else {
-                                Ok(Vec::new())
-                            };
-                            Finished::Preview(details, printers, requested.unwrap_or_default())
-                        })
-                    }
-                    Operation::Printers(p, names) => {
-                        pc_transfer::restore_printers(&p, &names, &token, &mut progress)
-                            .map(Finished::Printers)
-                    }
+                        Finished::Preview(details, printers)
+                    }),
                     Operation::Backup(p) => pc_transfer::backup_outcome_with_ready(
                         &p,
                         &token,
@@ -597,20 +600,15 @@ impl App {
                         },
                     )
                     .map(Finished::Backup),
-                    Operation::Restore {
-                        package,
-                        c,
-                        d,
-                        folders,
-                        name_settings,
-                    } => pc_transfer::restore_selected(
+                    Operation::Restore(package, selection) => pc_transfer::restore_migration(
                         &package,
-                        &folders,
-                        c.as_deref(),
-                        d.as_deref(),
-                        name_settings,
+                        &selection,
                         &token,
                         &mut progress,
+                        |path, names, cancel, progress| {
+                            let install = printer_job.ok_or("無法啟動印表機還原工作")?;
+                            install(path, names, cancel, progress)
+                        },
                     )
                     .map(Finished::Restore),
                 };
@@ -697,6 +695,10 @@ impl App {
             let name_settings = job.name_settings;
             let cancelled = job.cancel.load(Ordering::Relaxed);
             self.job = None;
+            if preview.is_some() && preview != edit_path(self.window, PACKAGE) {
+                self.refresh();
+                return;
+            }
             let (status, detail) = match result {
                 Ok(Finished::Backup(done)) => {
                     use pc_transfer::BackupStatus::*;
@@ -736,45 +738,33 @@ impl App {
                     }
                     (title, detail)
                 }
-                Ok(Finished::Preview(mut details, printers, requested)) => {
+                Ok(Finished::Preview(mut details, printers)) => {
                     self.previewed = preview;
                     self.apply_folders(details.folder_ids);
-                    if printer_only(self.window) {
-                        details.text.push_str("\r\n若使用另一個管理員帳號授權，完成後請回到原登入帳號核對預設印表機。");
-                    }
+                    let mut warnings = Vec::new();
                     match printers {
                         Ok(rows) => {
-                            for row in rows.iter().filter(|p| !p.detail.is_empty()) {
-                                details
-                                    .text
-                                    .push_str(&format!("\r\n印表機 {}：{}", row.name, row.detail));
+                            for row in rows.iter().filter(|p| !p.available) {
+                                warnings.push(format!("略過印表機 {}：{}", row.name, row.detail));
                             }
-                            if let Err(error) = printer_list::fill(self.window, &rows, &requested) {
-                                let _ = printer_list::fill(self.window, &[], &[]);
-                                details.text.push_str(&format!("\r\n{error}"));
+                            if rows.is_empty() && details.has_printer_inventory {
+                                warnings.push("備份所記錄的印表機沒有可還原的清單項目。".into());
+                            }
+                            if let Err(error) = printer_list::fill(self.window, &rows) {
+                                let _ = printer_list::fill(self.window, &[]);
+                                warnings.push(error);
                             }
                         }
-                        Err(error) => details.text.push_str(&format!("\r\n印表機清單：{error}")),
+                        Err(error) => warnings.push(format!("無法讀取印表機清單：{error}")),
                     }
-                    (
-                        if printer_only(self.window) {
-                            "請核對勾選的項目，再按「還原所選印表機」。"
-                        } else {
-                            "預覽完成。請選擇要還原的項目。"
-                        },
-                        details.text,
-                    )
+                    self.printer_warning = (!warnings.is_empty()).then(|| warnings.join("\r\n"));
+                    if let Some(warning) = &self.printer_warning {
+                        details.text.push_str("\r\n");
+                        details.text.push_str(warning);
+                    }
+                    layout(self.window);
+                    ("備份內容", details.text)
                 }
-                Ok(Finished::Printers(done)) => (
-                    if done.complete {
-                        "印表機還原完成"
-                    } else if cancelled {
-                        "印表機還原已取消"
-                    } else {
-                        "印表機還原已結束，有項目需要核對"
-                    },
-                    done.message,
-                ),
                 Ok(Finished::Restore(done)) => {
                     let mut detail = done.message;
                     if name_settings && done.complete && !cancelled {
@@ -798,7 +788,16 @@ impl App {
                     } else if name_settings {
                         detail.push_str("\r\n還原有未完成項目或已取消，Windows 名稱設定未開啟。");
                     }
-                    ("執行結果", detail)
+                    (
+                        if cancelled {
+                            "還原已取消"
+                        } else if done.complete {
+                            "還原完成"
+                        } else {
+                            "還原結束，有項目需要核對"
+                        },
+                        detail,
+                    )
                 }
                 Err(detail) if name_settings => {
                     ("無法完成", format!("{detail}\r\nWindows 名稱設定未開啟。"))
@@ -857,9 +856,48 @@ impl App {
         }
         self.refresh();
     }
+    fn reset_source(&mut self) {
+        self.previewed = None;
+        self.printer_warning = None;
+        self.apply_folders(Vec::new());
+        let _ = printer_list::fill(self.window, &[]);
+        self.text(MANUAL_C, "");
+        self.text(MANUAL_D, "");
+        check(self.window, ADJUST, false);
+        self.text(ADJUST, "調整還原項目");
+        self.text(SELECTION, "");
+        self.text(OUTPUT, "");
+        self.text(STATUS, "選擇備份資料夾後會自動讀取內容。");
+        layout(self.window);
+        self.refresh();
+    }
+
+    fn read_source(&mut self) {
+        // Keep the latest edit queued while an older SMB preview finishes.
+        if self.job.is_some() {
+            return;
+        }
+        unsafe {
+            KillTimer(self.window, PREVIEW_TIMER);
+        }
+        if let Some(path) = edit_path(self.window, PACKAGE) {
+            if !path.is_absolute() {
+                self.text(STATUS, "請輸入完整的備份路徑，或按「瀏覽」選取資料夾。");
+            } else if self.previewed.as_ref() != Some(&path) {
+                self.start(Operation::Preview(path));
+            }
+        }
+    }
+
+    fn choose_source(&mut self, path: &Path) {
+        self.reset_source();
+        self.text(PACKAGE, path.as_os_str());
+        self.read_source();
+    }
+
     fn action(&mut self, id: usize) {
         if id == CLOSE_REQUEST {
-            if self.job.is_some() {
+            if self.job.as_ref().is_some_and(|j| j.preview.is_none()) {
                 self.cancel();
             } else {
                 unsafe {
@@ -868,24 +906,43 @@ impl App {
             }
             return;
         }
+        let id = id as i32;
+        let reading = self.job.as_ref().is_some_and(|j| j.preview.is_some());
+        if self.restore && (self.job.is_none() || reading) {
+            match id {
+                PACKAGE => {
+                    let path = edit_path(self.window, PACKAGE);
+                    // A successful browser selection also posts EN_CHANGE.
+                    if self.previewed == path && path.is_some()
+                        || reading
+                            && self.job.as_ref().and_then(|j| j.preview.as_ref()) == path.as_ref()
+                    {
+                        return;
+                    }
+                    self.reset_source();
+                    unsafe {
+                        SetTimer(self.window, PREVIEW_TIMER, 420, None);
+                    }
+                    return;
+                }
+                BROWSE => {
+                    if let Some(path) = browse_folder(self.window, "選擇備份資料夾") {
+                        self.choose_source(&path);
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
         if let Some(job) = self.job.as_ref() {
-            if id as i32 == CANCEL {
+            if id == CANCEL {
                 self.cancel();
-            } else if id as i32 == OPEN_MANUAL
+            } else if id == OPEN_MANUAL
                 && let Some(path) = job.manual_directory.as_deref()
                 && let Err(error) = open_backup_folder(self.window, path)
             {
                 dialog(self.window, "開啟補件目錄", &error, MB_ICONWARNING);
             }
-            return;
-        }
-        let id = id as i32;
-        if printer_only(self.window)
-            && !matches!(
-                id,
-                PACKAGE | BROWSE | PREVIEW | printer_list::LIST | printer_list::INSTALL | CANCEL
-            )
-        {
             return;
         }
         if !self.restore {
@@ -901,16 +958,16 @@ impl App {
         }
         let path = edit_path(self.window, PACKAGE);
         match id {
-            PACKAGE => {
-                if self.restore && self.previewed.is_some() && self.previewed != path {
-                    self.previewed = None;
-                    self.apply_folders(Vec::new());
-                    let _ = printer_list::fill(self.window, &[], &[]);
-                    self.text(MANUAL_C, "");
-                    self.text(MANUAL_D, "");
-                    self.text(OUTPUT, "請重新預覽這個備份資料夾。");
-                    self.text(STATUS, "等待預覽");
-                }
+            ADJUST if self.restore => {
+                self.text(
+                    ADJUST,
+                    if checked(self.window, ADJUST) {
+                        "收合還原項目"
+                    } else {
+                        "調整還原項目"
+                    },
+                );
+                layout(self.window);
             }
             BROWSE | BROWSE_C | BROWSE_D => {
                 let (edit, label) = match id {
@@ -929,7 +986,7 @@ impl App {
                     self.text(edit, p.as_os_str());
                 }
             }
-            PREVIEW | START => {
+            START => {
                 let Some(p) = path else {
                     return;
                 };
@@ -942,80 +999,46 @@ impl App {
                     );
                     return;
                 }
-                if id == PREVIEW {
-                    self.previewed = None;
-                    self.apply_folders(Vec::new());
-                    let _ = printer_list::fill(self.window, &[], &[]);
-                    self.start(Operation::Preview(
-                        p,
-                        printer_only(self.window).then(Vec::new),
-                    ));
-                } else if self.restore {
+                if self.restore {
                     if self.previewed.as_ref() != Some(&p) {
                         return;
                     }
-                    let c = edit_path(self.window, MANUAL_C);
-                    let d = edit_path(self.window, MANUAL_D);
-                    let folders = self.selected_folders();
-                    if folders.is_empty() && c.is_none() && d.is_none() {
-                        self.text(STATUS, "請勾選資料夾或指定人工區目的地。");
+                    let printers = printer_list::selected(self.window);
+                    let skipped_all_printers =
+                        printers.is_empty() && printer_list::count(self.window) > 0;
+                    let selection = pc_transfer::MigrationSelection {
+                        folders: self.selected_folders(),
+                        printers,
+                        manual_c: edit_path(self.window, MANUAL_C),
+                        manual_d: edit_path(self.window, MANUAL_D),
+                        open_name_settings: checked(self.window, NAME_SETTINGS),
+                        printer_warning: if skipped_all_printers {
+                            None
+                        } else {
+                            self.printer_warning.clone()
+                        },
+                    };
+                    if selection.folders.is_empty()
+                        && selection.printers.is_empty()
+                        && selection.manual_c.is_none()
+                        && selection.manual_d.is_none()
+                    {
                         return;
                     }
-                    let name_settings = checked(self.window, NAME_SETTINGS);
-                    if [c.as_deref(), d.as_deref()]
-                        .iter()
+                    if [selection.manual_c.as_deref(), selection.manual_d.as_deref()]
+                        .into_iter()
                         .flatten()
                         .any(|v| !v.is_absolute())
                     {
                         dialog(
                             self.window,
-                            "人工資料目的地",
-                            "請為人工區指定完整路徑，或清空欄位以略過。",
+                            "人工補件目的地",
+                            "請指定完整的資料夾路徑，或清空欄位以略過。",
                             MB_ICONWARNING,
                         );
                         return;
                     }
-                    fn target(p: Option<&Path>) -> String {
-                        p.map(|v| v.display().to_string())
-                            .unwrap_or_else(|| "留待人工處理".into())
-                    }
-                    let folder_names = FOLDERS
-                        .iter()
-                        .filter(|(_, id, _)| folders.iter().any(|s| s == id))
-                        .map(|(_, _, name)| *name)
-                        .collect::<Vec<_>>()
-                        .join("、");
-                    let msg = format!(
-                        "從以下備份還原到目前登入帳號：\n{}\n\n個人資料夾：{}\n人工 C 區：{}\n人工 D 區：{}\n\n電腦名稱：{}\n\n確認開始？",
-                        p.display(),
-                        if folder_names.is_empty() {
-                            "未選取"
-                        } else {
-                            &folder_names
-                        },
-                        target(c.as_deref()),
-                        target(d.as_deref()),
-                        if name_settings {
-                            "還原成功後開啟 Windows 設定，由您自行命名"
-                        } else {
-                            "保留新電腦目前的名稱"
-                        }
-                    );
-                    if dialog(
-                        self.window,
-                        "確認還原",
-                        &msg,
-                        MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION,
-                    ) == IDYES
-                    {
-                        self.start(Operation::Restore {
-                            package: p,
-                            c,
-                            d,
-                            folders,
-                            name_settings,
-                        });
-                    }
+                    self.start(Operation::Restore(p, selection));
                 } else {
                     if self.backup_end == Some(BackupEnd::Retryable)
                         && dialog(
@@ -1030,77 +1053,13 @@ impl App {
                     self.start(Operation::Backup(p));
                 }
             }
-            printer_list::INSTALL if self.restore => self.install_selected_printers(),
             _ => {}
         }
         self.refresh();
     }
-
-    fn install_selected_printers(&mut self) {
-        let Some(package) = &self.previewed else {
-            return;
-        };
-        if edit_path(self.window, PACKAGE).as_ref() != Some(package) {
-            return;
-        }
-        let selected = printer_list::selected(self.window);
-        if selected.is_empty() {
-            return;
-        }
-        let elevated = match pc_transfer::current_process_elevated() {
-            Ok(value) => value,
-            Err(error) => {
-                dialog(self.window, "印表機還原", &error, MB_ICONERROR);
-                return;
-            }
-        };
-        if !elevated {
-            match printer_list::elevated_preview(self.window, package, &selected) {
-                Ok(true) => self.text(
-                    STATUS,
-                    "請在管理員視窗核對所選印表機，再按「還原所選印表機」。",
-                ),
-                Ok(false) => {
-                    self.text(STATUS, "已在管理員視窗開啟備份，請重新勾選要還原的印表機。")
-                }
-                Err(error) => {
-                    self.text(STATUS, &error);
-                    dialog(self.window, "印表機還原", &error, MB_ICONWARNING);
-                }
-            }
-            return;
-        }
-        let shown = selected
-            .iter()
-            .take(12)
-            .cloned()
-            .collect::<Vec<_>>()
-            .join("\n");
-        let more = if selected.len() > 12 {
-            format!("\n另有 {} 台，完整選取請見清單。", selected.len() - 12)
-        } else {
-            String::new()
-        };
-        let message = format!(
-            "來源：{}\n\n{}{}\n\n將在這台電腦安裝這 {} 台印表機需要的驅動，並建立可還原的連接埠及佇列。確定繼續？",
-            package.display(),
-            shown,
-            more,
-            selected.len()
-        );
-        if dialog(
-            self.window,
-            "確認還原所選印表機",
-            &message,
-            MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION,
-        ) == IDYES
-        {
-            self.start(Operation::Printers(package.clone(), selected));
-        }
-    }
 }
 
-fn open(restore: bool) -> Result<(), String> {
+fn open(restore: bool, printer_job: Option<PrinterJob>) -> Result<(), String> {
     unsafe {
         {
             let init = INITCOMMONCONTROLSEX {
@@ -1116,8 +1075,6 @@ fn open(restore: bool) -> Result<(), String> {
             }
         }
         let instance = GetModuleHandleW(null());
-        let requested = restore.then(printer_list::requested_preview).flatten();
-        let dedicated_printers = requested.is_some();
         let class = wide("WesPcTransferWindow");
         // Each binary embeds its own multi-size application icon at resource ID 1.
         let icon = |width, height| {
@@ -1156,9 +1113,7 @@ fn open(restore: bool) -> Result<(), String> {
         let window = CreateWindowExW(
             WS_EX_CONTROLPARENT,
             class.as_ptr(),
-            wide(if dedicated_printers {
-                concat!("換機還原 ─ 印表機 ", env!("CARGO_PKG_VERSION"))
-            } else if restore {
+            wide(if restore {
                 concat!("換機還原 ", env!("CARGO_PKG_VERSION"))
             } else {
                 concat!("通用 Windows 備份工具 ", env!("CARGO_PKG_VERSION"))
@@ -1207,7 +1162,7 @@ fn open(restore: bool) -> Result<(), String> {
         )?;
         control(window, PACKAGE, "EDIT", "", edit)?;
         control(window, BROWSE, "BUTTON", "瀏覽…", button)?;
-        if restore && !dedicated_printers {
+        if restore {
             for (label, id, browse, title) in [
                 (C_LABEL, MANUAL_C, BROWSE_C, "人工 C 區（選填）"),
                 (D_LABEL, MANUAL_D, BROWSE_D, "人工 D 區（選填）"),
@@ -1216,7 +1171,7 @@ fn open(restore: bool) -> Result<(), String> {
                 control(window, id, "EDIT", "", edit)?;
                 control(window, browse, "BUTTON", "瀏覽…", button)?;
             }
-            control(window, FOLDER_LABEL, "STATIC", "要還原的個人資料夾", 0)?;
+            control(window, FOLDER_LABEL, "STATIC", "個人資料夾", 0)?;
             for (id, _, title) in FOLDERS {
                 control(
                     window,
@@ -1248,7 +1203,7 @@ fn open(restore: bool) -> Result<(), String> {
             STATUS,
             "STATIC",
             if restore {
-                "選取備份資料夾並按「預覽備份內容」，即可勾選還原項目。"
+                "請選擇要還原的備份資料夾。"
             } else {
                 "按下開始，在目的地建立本次備份資料夾。"
             },
@@ -1263,7 +1218,14 @@ fn open(restore: bool) -> Result<(), String> {
         )?;
         if restore {
             printer_list::create(window)?;
-            control(window, PREVIEW, "BUTTON", "預覽備份內容", button)?;
+            control(window, SELECTION, "STATIC", "", 0)?;
+            control(
+                window,
+                ADJUST,
+                "BUTTON",
+                "調整還原項目",
+                WS_TABSTOP | (BS_AUTOCHECKBOX | BS_PUSHLIKE) as u32,
+            )?;
         } else {
             control(window, FINISH, "BUTTON", "關閉", button)?;
             ShowWindow(GetDlgItem(window, FINISH), SW_HIDE);
@@ -1300,23 +1262,17 @@ fn open(restore: bool) -> Result<(), String> {
                 ),
             }
         }
-        if !dedicated_printers {
-            control(
-                window,
-                START,
-                "BUTTON",
-                if restore {
-                    "還原個人檔案"
-                } else {
-                    "開始備份"
-                },
-                if restore {
-                    button
-                } else {
-                    WS_TABSTOP | BS_DEFPUSHBUTTON as u32
-                },
-            )?;
-        }
+        control(
+            window,
+            START,
+            "BUTTON",
+            if restore {
+                "開始還原"
+            } else {
+                "開始備份"
+            },
+            WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
+        )?;
         control(window, CANCEL, "BUTTON", "取消工作", button)?;
         let body_font = UiFont::new(16, FW_NORMAL);
         let heading_font = UiFont::new(27, FW_SEMIBOLD);
@@ -1337,10 +1293,10 @@ fn open(restore: bool) -> Result<(), String> {
                 NAME_SETTINGS,
                 printer_list::LABEL,
                 printer_list::LIST,
-                printer_list::INSTALL,
+                SELECTION,
                 STATUS,
                 OUTPUT,
-                PREVIEW,
+                ADJUST,
                 START,
                 CANCEL,
             ]
@@ -1384,13 +1340,31 @@ fn open(restore: bool) -> Result<(), String> {
             available: Vec::new(),
             job: None,
             backup_end: None,
+            printer_job,
+            printer_warning: None,
         };
         app.refresh();
-        if let Some((path, names)) = requested {
-            // Arguments can only open a read-only preview. Installation always
-            // needs a fresh explicit click and confirmation in this window.
-            app.text(PACKAGE, path.as_os_str());
-            app.start(Operation::Preview(path, Some(names)));
+        let mut source_scan = None;
+        if restore {
+            DragAcceptFiles(window, 1);
+            if let Some(path) = std::env::args_os()
+                .nth(1)
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+            {
+                app.choose_source(&path);
+            } else {
+                let (send, receive) = mpsc::channel();
+                if std::thread::Builder::new()
+                    .name("locate-backup".into())
+                    .spawn(move || {
+                        let _ = send.send(pc_transfer::default_restore_source());
+                    })
+                    .is_ok()
+                {
+                    source_scan = Some(receive);
+                }
+            }
         }
         if SetTimer(window, 1, 200, None) == 0 {
             return Err("無法建立進度更新計時器。".into());
@@ -1414,10 +1388,48 @@ fn open(restore: bool) -> Result<(), String> {
                 return Err(format!("無法讀取視窗訊息，代碼 {}", GetLastError()));
             }
             if msg.hwnd == window && msg.message == ACTION {
+                if matches!(msg.wParam as i32, PACKAGE | BROWSE) {
+                    source_scan = None;
+                }
                 app.action(msg.wParam);
                 continue;
             }
+            if msg.hwnd == window && msg.message == WM_DROPFILES && restore {
+                let drop = msg.wParam as HDROP;
+                let count = DragQueryFileW(drop, u32::MAX, null_mut(), 0);
+                if count == 1 && app.job.as_ref().is_none_or(|j| j.preview.is_some()) {
+                    let len = DragQueryFileW(drop, 0, null_mut(), 0);
+                    let mut buf = vec![0; len as usize + 1];
+                    if DragQueryFileW(drop, 0, buf.as_mut_ptr(), len + 1) == len && len != 0 {
+                        source_scan = None;
+                        app.choose_source(Path::new(&OsString::from_wide(&buf[..len as usize])));
+                    }
+                }
+                DragFinish(drop);
+                continue;
+            }
             if msg.hwnd == window && msg.message == WM_TIMER {
+                if msg.wParam == SELECTION_TIMER {
+                    KillTimer(window, SELECTION_TIMER);
+                    app.refresh();
+                    continue;
+                }
+                if msg.wParam == PREVIEW_TIMER {
+                    app.read_source();
+                    continue;
+                }
+                if let Some(result) = source_scan.as_ref().and_then(|rx| rx.try_recv().ok()) {
+                    source_scan = None;
+                    if edit_path(window, PACKAGE).is_none() {
+                        match result {
+                            Ok(Some(path)) => app.choose_source(&path),
+                            Ok(None) => {}
+                            Err(error) => {
+                                app.text(STATUS, format!("未能自動找出備份，請按「瀏覽」。{error}"))
+                            }
+                        }
+                    }
+                }
                 app.poll();
                 continue;
             }
@@ -1429,7 +1441,18 @@ fn open(restore: bool) -> Result<(), String> {
     }
 }
 
+// Backup and Restore share this native window implementation, with separate entry points.
+#[allow(dead_code)]
 pub fn run(restore: bool) {
+    run_app(restore, None);
+}
+
+#[allow(dead_code)]
+pub fn run_restore_with_printer_job(printer_job: PrinterJob) {
+    run_app(true, Some(printer_job));
+}
+
+fn run_app(restore: bool, printer_job: Option<PrinterJob>) {
     let hr = unsafe { CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) };
     if hr < 0 {
         dialog(
@@ -1440,7 +1463,7 @@ pub fn run(restore: bool) {
         );
         return;
     }
-    if let Err(e) = open(restore) {
+    if let Err(e) = open(restore, printer_job) {
         dialog(null_mut(), "換機工具", &e, MB_ICONERROR);
     }
     unsafe {

@@ -57,6 +57,8 @@ mod ui {
                     available: Vec::new(),
                     job: None,
                     backup_end: None,
+                    printer_job: None,
+                    printer_warning: None,
                 }
             }
 
