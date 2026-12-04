@@ -370,6 +370,73 @@ pub fn check_separate(source: &Path, destination: &Path) -> Result<(), String> {
     check().map_err(|e| format!("{} → {}：{e}", source.display(), destination.display()))
 }
 
+fn is_run_name(name: &OsStr) -> bool {
+    let Some((time, sequence)) = name
+        .to_str()
+        .and_then(|s| s.strip_prefix("PC-Backup-"))
+        .and_then(|s| s.split_once('-'))
+    else {
+        return false;
+    };
+    !time.is_empty()
+        && time.bytes().all(|c| c.is_ascii_digit())
+        && sequence.len() == 3
+        && sequence.bytes().all(|c| c.is_ascii_digit())
+}
+
+fn validate_package_location(root: &Path, package: &Path) -> io::Result<()> {
+    if package.parent() != Some(root) || !package.file_name().is_some_and(is_run_name) {
+        return Err(io::Error::other("備份必須使用目的地內獨立的新執行目錄"));
+    }
+    Ok(())
+}
+
+/// Unlike a plain recursive copy, backing up into a source is allowed because
+/// traversal explicitly excludes this run. A source within the run is invalid.
+pub fn check_backup_package(
+    source: &Path,
+    output_root: &Path,
+    package: &Path,
+) -> Result<(), String> {
+    let check = || {
+        validate_package_location(output_root, package)?;
+        let sources = directory_chain(source, false)?;
+        let packages = directory_chain(package, false)?;
+        if contains(package, &packages, source, &sources) {
+            return Err(io::Error::other("來源位於本次備份目錄內"));
+        }
+        Ok(())
+    };
+    check().map_err(|e| format!("{} → {}：{e}", source.display(), package.display()))
+}
+
+#[derive(Clone, Copy)]
+enum Operation<'a> {
+    Ordinary,
+    Manual(&'a Path),
+    Backup { root: &'a Path, package: &'a Path },
+}
+
+fn existing_run(path: &Path) -> bool {
+    // Require both marker files and a parseable format-1 manifest. A user's
+    // ordinary folder with a similar name must still be backed up.
+    let Ok(_directory) = platform::inspect(path, true) else {
+        return false;
+    };
+    if !fs::symlink_metadata(path.join("backup-session.lock")).is_ok_and(|m| m.is_file()) {
+        return false;
+    }
+    let manifest = path.join(crate::MANIFEST);
+    let Ok(handle) = platform::inspect(&manifest, false) else {
+        return false;
+    };
+    if !handle.metadata().is_ok_and(|m| m.len() <= 1024 * 1024) {
+        return false;
+    }
+    serde_json::from_reader::<_, crate::Manifest>(handle.take(1024 * 1024))
+        .is_ok_and(|m| m.format_version == 1 && !m.folders.is_empty())
+}
+
 struct Frame {
     entries: ReadDir,
     source: PathBuf,
@@ -535,7 +602,12 @@ impl Copier<'_> {
         }
     }
 
-    fn run(&mut self, source: &Path, destination: &Path, package: Option<&Path>) -> io::Result<()> {
+    fn run(
+        &mut self,
+        source: &Path,
+        destination: &Path,
+        operation: Operation<'_>,
+    ) -> io::Result<()> {
         self.check_cancel()?;
         let sources = directory_chain(source, false)?;
         if sources.last().is_none_or(|x| x.path != source) {
@@ -545,9 +617,20 @@ impl Copier<'_> {
         // In manual mode the source is exactly one known child of the package;
         // its retained ancestor handles pin both the package and its parent chain.
         let package_roots = &sources[..sources.len() - 1];
-        let check = |dirs: &[Ancestor]| match package {
-            Some(pkg) => manual_destination(pkg, package_roots, destination, dirs),
-            None => separate(source, &sources, destination, dirs),
+        let check = |dirs: &[Ancestor]| match operation {
+            Operation::Manual(pkg) => manual_destination(pkg, package_roots, destination, dirs),
+            Operation::Ordinary => separate(source, &sources, destination, dirs),
+            Operation::Backup { root, package } => {
+                validate_package_location(root, package)?;
+                let index = dirs
+                    .iter()
+                    .position(|a| a.path == package)
+                    .ok_or_else(|| io::Error::other("找不到本次備份目錄"))?;
+                if contains(package, &dirs[..=index], source, &sources) {
+                    return Err(io::Error::other("來源位於本次備份內"));
+                }
+                Ok(())
+            }
         };
         check(&previous)?;
         let destinations = directory_chain(destination, true).map_err(destination_error)?;
@@ -574,7 +657,7 @@ impl Copier<'_> {
             self.activity("盤點", &src, 0, 0);
             let top = frame.source == source;
             let processed = validate_name(&name).and_then(|()| {
-                if top && let Some(pkg) = package {
+                if top && let Operation::Manual(pkg) = operation {
                     // A top-level source directory may map to an ancestor of the package.
                     // Compare actual child identity as well as its spelling (8.3 aliases).
                     separate(pkg, package_roots, &dst, &destinations)?;
@@ -592,6 +675,31 @@ impl Copier<'_> {
                     }
                 }
                 if entry.file_type()?.is_dir() {
+                    if let Operation::Backup { root, package } = operation
+                        && is_run_name(&name)
+                    {
+                        let output = destinations
+                            .iter()
+                            .find(|a| a.path == root)
+                            .ok_or_else(|| io::Error::other("找不到目的地目錄"))?;
+                        let frame_id = platform::identity(&frame._source)?;
+                        let same_root = match (frame_id, output.id) {
+                            (Some(a), Some(b)) => a == b,
+                            _ => fs::canonicalize(&frame.source)? == fs::canonicalize(root)?,
+                        };
+                        let active_name = package
+                            .file_name()
+                            .is_some_and(|n| platform::equal(n, &name));
+                        if same_root && (active_name || existing_run(&src)) {
+                            return Ok(None);
+                        }
+                        // An SMB provider with no stable file IDs may expose the
+                        // same share via two non-equivalent canonical names.
+                        if active_name && !same_root && (frame_id.is_none() || output.id.is_none())
+                        {
+                            return Err(io::Error::other("無法辨識同名目錄是否為本次備份，已略過"));
+                        }
+                    }
                     Frame::open(src.clone(), dst.clone()).map(Some)
                 } else {
                     self.copy_file(&src, &dst).map(|()| None)
@@ -654,7 +762,36 @@ pub fn transfer(
     cancel: &AtomicBool,
     report: &mut dyn FnMut(String),
 ) -> TransferReport {
-    transfer_checked(source, destination, None, cancel, report)
+    transfer_checked(source, destination, Operation::Ordinary, cancel, report)
+}
+
+pub fn backup_transfer(
+    source: &Path,
+    output_root: &Path,
+    package: &Path,
+    relative_target: &Path,
+    cancel: &AtomicBool,
+    report: &mut dyn FnMut(String),
+) -> TransferReport {
+    if !crate::IDS
+        .iter()
+        .any(|(id, _)| relative_target == Path::new("Data").join(id))
+    {
+        return TransferReport {
+            errors: vec!["未知的備份資料目錄".into()],
+            ..Default::default()
+        };
+    }
+    transfer_checked(
+        source,
+        &package.join(relative_target),
+        Operation::Backup {
+            root: output_root,
+            package,
+        },
+        cancel,
+        report,
+    )
 }
 
 pub fn transfer_manual(
@@ -673,7 +810,7 @@ pub fn transfer_manual(
     transfer_checked(
         &package.join(area),
         destination,
-        Some(package),
+        Operation::Manual(package),
         cancel,
         report,
     )
@@ -682,7 +819,7 @@ pub fn transfer_manual(
 fn transfer_checked(
     source: &Path,
     destination: &Path,
-    package: Option<&Path>,
+    operation: Operation<'_>,
     cancel: &AtomicBool,
     report: &mut dyn FnMut(String),
 ) -> TransferReport {
@@ -695,7 +832,7 @@ fn transfer_checked(
         result: TransferReport::default(),
     };
     (copier.report)(format!("開始處理　{}", source.display()));
-    if let Err(e) = copier.run(source, destination, package) {
+    if let Err(e) = copier.run(source, destination, operation) {
         if cancel.load(Ordering::Relaxed) {
             copier.result.cancelled = true;
         } else {
@@ -716,6 +853,80 @@ mod tests {
     use tempfile::tempdir;
     fn copy(a: &Path, b: &Path) -> TransferReport {
         transfer(a, b, &AtomicBool::new(false), &mut |_| {})
+    }
+    fn write_run_markers(path: &Path) {
+        fs::create_dir_all(path).unwrap();
+        fs::write(path.join("backup-session.lock"), b"").unwrap();
+        fs::write(path.join(crate::MANIFEST),r#"{"format_version":1,"computer":"test","status":"complete","folders":[{"id":"desktop","directory":"Data/desktop","source":null,"status":"complete","files":1,"bytes":4,"exceptions":0}]}"#).unwrap();
+    }
+    #[test]
+    fn nested_backup_keeps_ordinary_files_and_omits_only_runs_in_selected_root() {
+        for directly_on_desktop in [true, false] {
+            let temp = tempdir().unwrap();
+            let src = temp.path().join("Desktop");
+            let root = if directly_on_desktop {
+                src.clone()
+            } else {
+                src.join("換機工具")
+            };
+            let package = root.join("PC-Backup-1000000000002-000");
+            let old = root.join("PC-Backup-1000000000001-000");
+            let similar = root.join("PC-Backup-1000000000000-000");
+            let elsewhere = src.join("案件/PC-Backup-1000000000001-000");
+            write_run_markers(&package);
+            write_run_markers(&old);
+            write_run_markers(&elsewhere);
+            fs::create_dir_all(&similar).unwrap();
+            fs::write(similar.join("普通文件"), b"keep").unwrap();
+            fs::write(root.join("工具說明.txt"), b"keep").unwrap();
+            let result = backup_transfer(
+                &src,
+                &root,
+                &package,
+                Path::new("Data/desktop"),
+                &AtomicBool::new(false),
+                &mut |_| {},
+            );
+            assert!(result.errors.is_empty(), "{result:?}");
+            let copied = package.join("Data/desktop");
+            for path in [
+                similar.join("普通文件"),
+                root.join("工具說明.txt"),
+                elsewhere.join(crate::MANIFEST),
+            ] {
+                assert!(
+                    copied.join(path.strip_prefix(&src).unwrap()).is_file(),
+                    "{path:?}"
+                );
+            }
+            for path in [&old, &package] {
+                assert!(!copied.join(path.strip_prefix(&src).unwrap()).exists());
+            }
+        }
+    }
+
+    #[test]
+    fn backup_preflight_rejects_sources_within_output_run_and_destination_escape() {
+        let temp = tempdir().unwrap();
+        let root = temp.path();
+        let package = root.join("PC-Backup-1000000000002-000");
+        assert!(check_backup_package(root, root, &package).is_ok());
+        assert!(check_backup_package(&package, root, &package).is_err());
+        assert!(check_backup_package(&package.join("Data"), root, &package).is_err());
+        assert!(check_backup_package(root, root, &root.join("user-files")).is_err());
+        write_run_markers(&package);
+        for invalid in ["../outside", "Data/../outside", "Data/unknown"] {
+            let result = backup_transfer(
+                root,
+                root,
+                &package,
+                Path::new(invalid),
+                &AtomicBool::new(false),
+                &mut |_| {},
+            );
+            assert!(!result.errors.is_empty());
+        }
+        assert!(!root.join("outside").exists());
     }
     #[test]
     fn conflict_same_size_preserves_original_and_reuses_copy() {
