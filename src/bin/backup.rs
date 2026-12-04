@@ -1,7 +1,9 @@
 #![windows_subsystem = "windows"]
+#[path = "../startup.rs"]
+mod startup;
 #[path = "../ui.rs"]
 mod ui;
 
-fn main() {
-    ui::run(false);
+fn main() -> std::process::ExitCode {
+    startup::run()
 }
