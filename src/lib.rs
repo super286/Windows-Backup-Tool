@@ -336,7 +336,12 @@ pub fn backup(
 ) -> Result<String, String> {
     backup_outcome(destination, cancel, progress).map(|result| result.message)
 }
-pub fn preview(package: &Path) -> Result<String, String> {
+pub struct RestorePreview {
+    pub text: String,
+    pub folder_ids: Vec<String>,
+}
+
+pub fn preview_options(package: &Path) -> Result<RestorePreview, String> {
     platform::check_interactive_identity()?;
     let m = read_manifest(package)?;
     let mut text = format!(
@@ -345,6 +350,7 @@ pub fn preview(package: &Path) -> Result<String, String> {
         platform::computer_name().unwrap_or_default(),
         status_zh(&m.status)
     );
+    let mut folder_ids = Vec::with_capacity(m.folders.len());
     for f in m.folders {
         let target = platform::known_folder(&f.id)
             .map(|p| p.display().to_string())
@@ -357,43 +363,77 @@ pub fn preview(package: &Path) -> Result<String, String> {
             f.files,
             status_zh(&f.status)
         );
+        folder_ids.push(f.id);
     }
     text.push_str("舊機 IP 詳見 SOURCE_MACHINE_INFO.txt。人工 C、D 可指定目錄或自行處理。");
-    Ok(text)
+    Ok(RestorePreview { text, folder_ids })
+}
+
+pub fn preview(package: &Path) -> Result<String, String> {
+    preview_options(package).map(|result| result.text)
+}
+
+pub struct RestoreCompletion {
+    pub message: String,
+    pub complete: bool,
 }
 
 fn run_restore(
     package: &Path,
     targets: &[(String, Result<PathBuf, String>)],
+    selected_ids: Option<&[String]>,
     manual_c: Option<&Path>,
     manual_d: Option<&Path>,
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(String),
-) -> Result<String, String> {
+) -> Result<RestoreCompletion, String> {
     let m = read_manifest(package)?;
-    check_ids(targets)?;
-    // Validate all selected destinations before creating anything.
-    let mut selected = Vec::new();
-    for (id, path) in targets {
-        if m.folders.iter().any(|f| &f.id == id)
-            && let Ok(p) = path
-        {
-            selected.push(p.as_path())
+    if !targets.is_empty() || selected_ids.is_none() {
+        check_ids(targets)?;
+    }
+    if let Some(ids) = selected_ids {
+        if ids.is_empty() && manual_c.is_none() && manual_d.is_none() {
+            return Err("請勾選要還原的資料夾，或指定人工區目的地。".into());
+        }
+        let mut seen = HashSet::new();
+        for id in ids {
+            let name = label(id)?;
+            if !seen.insert(id) {
+                return Err(format!("還原項目重複：{name}"));
+            }
+            if !m.folders.iter().any(|f| f.id == *id) {
+                return Err(format!("備份清單沒有此還原項目：{name}"));
+            }
+            if !targets.iter().any(|(target_id, _)| target_id == id) {
+                return Err(format!("尚未指定還原目的地：{name}"));
+            }
         }
     }
-    for target in &selected {
-        check_separate(package, target)?
+    let selected = |id: &str| selected_ids.is_none_or(|ids| ids.iter().any(|s| s == id));
+    // Validate all selected destinations before creating anything.
+    for (id, path) in targets {
+        if selected(id)
+            && m.folders.iter().any(|f| &f.id == id)
+            && let Ok(target) = path
+        {
+            check_separate(package, target)?;
+        }
     }
     for target in [manual_c, manual_d].into_iter().flatten() {
         transfer::check_manual_target(package, target)?;
     }
     let mut summary = String::new();
-    let mut partial = m.status != "complete";
+    let mut partial = false;
     let _ = writeln!(
         summary,
         "舊機備份：{}。來源缺漏請查閱備份內 backup-result.txt。",
         status_zh(&m.status)
     );
+    for folder in &m.folders {
+        if !selected(&folder.id) {
+            let _ = writeln!(summary, "{}：未勾選，略過。", label(&folder.id)?);
+        }
+    }
     let mut destination_failed = false;
     let mut record =
         |name: &str, target: &Path, r: TransferReport, expected: Option<(u64, u64)>| -> bool {
@@ -420,6 +460,9 @@ fn run_restore(
     for item in &m.folders {
         if cancel.load(Ordering::Relaxed) {
             break;
+        }
+        if !selected(&item.id) {
+            continue;
         }
         let name = label(&item.id)?;
         if item.status == "pending" {
@@ -461,14 +504,24 @@ fn run_restore(
     for line in omitted {
         let _ = writeln!(summary, "{line}");
     }
-    let state = if cancel.load(Ordering::Relaxed) {
+    let cancelled = cancel.load(Ordering::Relaxed);
+    let selected_state = if cancelled {
         "已取消"
     } else if partial {
         "有缺漏"
     } else {
         "完成"
     };
-    Ok(format!("還原{state}\r\n{}", summary.replace('\n', "\r\n")))
+    let _ = writeln!(summary, "本次選取項目：{selected_state}。");
+    let state = if !cancelled && m.status != "complete" {
+        "有缺漏"
+    } else {
+        selected_state
+    };
+    Ok(RestoreCompletion {
+        message: format!("還原{state}\r\n{}", summary.replace('\n', "\r\n")),
+        complete: !cancelled && !partial && m.status == "complete",
+    })
 }
 pub fn restore_folders(
     package: &Path,
@@ -482,7 +535,32 @@ pub fn restore_folders(
         .iter()
         .map(|(id, p)| (id.clone(), Ok(p.clone())))
         .collect::<Vec<_>>();
-    run_restore(package, &roots, manual_c, manual_d, cancel, progress)
+    run_restore(package, &roots, None, manual_c, manual_d, cancel, progress)
+        .map(|result| result.message)
+}
+
+pub fn restore_folders_selected(
+    package: &Path,
+    targets: &[(String, PathBuf)],
+    ids: &[String],
+    manual_c: Option<&Path>,
+    manual_d: Option<&Path>,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(String),
+) -> Result<RestoreCompletion, String> {
+    let roots = targets
+        .iter()
+        .map(|(id, p)| (id.clone(), Ok(p.clone())))
+        .collect::<Vec<_>>();
+    run_restore(
+        package,
+        &roots,
+        Some(ids),
+        manual_c,
+        manual_d,
+        cancel,
+        progress,
+    )
 }
 pub fn restore(
     package: &Path,
@@ -491,15 +569,53 @@ pub fn restore(
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(String),
 ) -> Result<String, String> {
-    platform::check_interactive_identity()?;
-    let summary = run_restore(
+    restore_system(package, None, manual_c, manual_d, false, cancel, progress)
+        .map(|result| result.message)
+}
+
+pub fn restore_selected(
+    package: &Path,
+    ids: &[String],
+    manual_c: Option<&Path>,
+    manual_d: Option<&Path>,
+    open_name_settings: bool,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(String),
+) -> Result<RestoreCompletion, String> {
+    restore_system(
         package,
-        &system_folders(),
+        Some(ids),
         manual_c,
         manual_d,
+        open_name_settings,
         cancel,
         progress,
-    )?;
+    )
+}
+
+fn restore_system(
+    package: &Path,
+    ids: Option<&[String]>,
+    manual_c: Option<&Path>,
+    manual_d: Option<&Path>,
+    open_name_settings: bool,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(String),
+) -> Result<RestoreCompletion, String> {
+    platform::check_interactive_identity()?;
+    let targets = IDS
+        .iter()
+        .filter(|(id, _)| ids.is_none_or(|sel| sel.iter().any(|v| v == id)))
+        .map(|(id, _)| (id.to_string(), platform::known_folder(id)))
+        .collect::<Vec<_>>();
+    let mut result = run_restore(package, &targets, ids, manual_c, manual_d, cancel, progress)?;
+    result.message.push_str(if !open_name_settings {
+        "電腦名稱：保留新機目前的名稱。\r\n"
+    } else if result.complete {
+        "電腦名稱：已選擇在 Windows 設定中自行命名。\r\n"
+    } else {
+        "電腦名稱：本次還原未完整完成，保留新機名稱。\r\n"
+    });
     let record = || -> std::io::Result<PathBuf> {
         let base = std::env::var_os("LOCALAPPDATA")
             .ok_or_else(|| std::io::Error::other("找不到本機應用程式資料夾"))?;
@@ -509,12 +625,14 @@ pub fn restore(
             .prefix("restore-")
             .suffix(".txt")
             .tempfile_in(dir)?;
-        file.write_all(summary.as_bytes())?;
+        file.write_all(result.message.as_bytes())?;
         let (_, path) = file.keep()?;
         Ok(path)
     };
-    match record() {
-        Ok(path) => Ok(format!("結果紀錄：{}\r\n{summary}", path.display())),
-        Err(e) => Ok(format!("無法保存結果紀錄：{e}\r\n{summary}")),
-    }
+    let note = match record() {
+        Ok(path) => format!("結果紀錄：{}", path.display()),
+        Err(e) => format!("無法保存結果紀錄：{e}"),
+    };
+    result.message = format!("{note}\r\n{}", result.message);
+    Ok(result)
 }

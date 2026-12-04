@@ -36,6 +36,18 @@ const D_LABEL: i32 = 503;
 const HEADING: i32 = 504;
 const SCOPE: i32 = 505;
 const PROGRESS: i32 = 506;
+const FOLDER_LABEL: i32 = 507;
+const NAME_LABEL: i32 = 508;
+const FOLDERS: [(i32, &str, &str); 6] = [
+    (601, "desktop", "桌面"),
+    (602, "documents", "文件"),
+    (603, "downloads", "下載"),
+    (604, "pictures", "圖片"),
+    (605, "videos", "影片"),
+    (606, "favorites", "我的最愛"),
+];
+const KEEP_NAME: i32 = 610;
+const NAME_SETTINGS: i32 = 611;
 const ACTION: u32 = WM_APP + 1;
 const CLOSE_REQUEST: usize = 0xffff;
 
@@ -53,6 +65,16 @@ fn edit_path(window: HWND, id: i32) -> Option<PathBuf> {
         let mut buf = vec![0; GetWindowTextLengthW(edit) as usize + 1];
         let len = GetWindowTextW(edit, buf.as_mut_ptr(), buf.len() as i32);
         (len > 0).then(|| PathBuf::from(OsString::from_wide(&buf[..len as usize])))
+    }
+}
+
+fn checked(window: HWND, id: i32) -> bool {
+    unsafe { SendMessageW(GetDlgItem(window, id), BM_GETCHECK, 0, 0) == BST_CHECKED as isize }
+}
+
+fn check(window: HWND, id: i32, on: bool) {
+    unsafe {
+        SendMessageW(GetDlgItem(window, id), BM_SETCHECK, usize::from(on), 0);
     }
 }
 
@@ -204,7 +226,15 @@ fn layout(window: HWND) {
             move_to(edit, 174, y, w - 283, 28);
             move_to(button, w - 101, y - 1, 85, 30);
         }
-        let y = 155;
+        move_to(FOLDER_LABEL, 16, 159, w - 32, 23);
+        let cell = (w - 32) / 6;
+        for (index, (id, _, _)) in FOLDERS.iter().enumerate() {
+            move_to(*id, 16 + index as i32 * cell, 184, cell, 25);
+        }
+        move_to(NAME_LABEL, 16, 217, w - 32, 23);
+        move_to(KEEP_NAME, 16, 242, 217, 25);
+        move_to(NAME_SETTINGS, 238, 242, w - 254, 25);
+        let y = 279;
         move_to(STATUS, 16, y, w - 32, 23);
         move_to(OUTPUT, 16, y + 26, w - 32, (h - y - 86).max(38));
         move_to(PREVIEW, 16, h - 47, 123, 32);
@@ -221,8 +251,18 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, w: WPARAM, l: LPAR
                 let notification = (w >> 16) as u32;
                 // Queue commands so nested native dialog messages never alias Rust UI state.
                 if notification == BN_CLICKED
-                    && matches!(id, BROWSE | BROWSE_C | BROWSE_D | PREVIEW | START | CANCEL)
-                    || id == PACKAGE && notification == EN_CHANGE
+                    && (matches!(
+                        id,
+                        BROWSE
+                            | BROWSE_C
+                            | BROWSE_D
+                            | PREVIEW
+                            | START
+                            | CANCEL
+                            | KEEP_NAME
+                            | NAME_SETTINGS
+                    ) || FOLDERS.iter().any(|(ctrl, _, _)| *ctrl == id))
+                    || matches!(id, PACKAGE | MANUAL_C | MANUAL_D) && notification == EN_CHANGE
                 {
                     PostMessageW(window, ACTION, id as usize, 0);
                 }
@@ -239,7 +279,7 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, w: WPARAM, l: LPAR
             WM_GETMINMAXINFO => {
                 let limits = &mut *(l as *mut MINMAXINFO);
                 limits.ptMinTrackSize = if GetDlgItem(window, HEADING).is_null() {
-                    POINT { x: 540, y: 450 }
+                    POINT { x: 660, y: 490 }
                 } else {
                     POINT { x: 700, y: 490 }
                 };
@@ -265,13 +305,16 @@ enum Operation {
     Backup(PathBuf),
     Restore {
         package: PathBuf,
+        folders: Vec<String>,
+        name_settings: bool,
         c: Option<PathBuf>,
         d: Option<PathBuf>,
     },
 }
 
 enum Finished {
-    Text(String),
+    Preview(pc_transfer::RestorePreview),
+    Restore(pc_transfer::RestoreCompletion),
     Backup(pc_transfer::BackupCompletion),
 }
 
@@ -280,6 +323,7 @@ struct Job {
     activity: Arc<Mutex<Option<String>>>,
     result: mpsc::Receiver<Result<Finished, String>>,
     preview: Option<PathBuf>,
+    name_settings: bool,
     started: Instant,
     last_activity: Instant,
     displayed_seconds: Option<u64>,
@@ -289,6 +333,7 @@ struct App {
     window: HWND,
     restore: bool,
     previewed: Option<PathBuf>,
+    available: Vec<String>,
     job: Option<Job>,
 }
 
@@ -322,10 +367,26 @@ impl App {
         }
         let path = edit_path(self.window, PACKAGE);
         self.enable(PREVIEW, idle && path.is_some());
-        self.enable(
-            START,
-            idle && path.is_some() && (!self.restore || self.previewed == path),
-        );
+        let preview_valid = path.is_some() && self.previewed == path;
+        let can_start = if self.restore {
+            for (ctrl, id, _) in FOLDERS {
+                self.enable(
+                    ctrl,
+                    idle && preview_valid && self.available.iter().any(|s| s == id),
+                );
+            }
+            for id in [KEEP_NAME, NAME_SETTINGS] {
+                self.enable(id, idle && preview_valid);
+            }
+            preview_valid
+                && (!self.selected_folders().is_empty()
+                    || [MANUAL_C, MANUAL_D]
+                        .iter()
+                        .any(|id| edit_path(self.window, *id).is_some()))
+        } else {
+            path.is_some()
+        };
+        self.enable(START, idle && can_start);
         self.enable(
             CANCEL,
             self.job
@@ -346,6 +407,23 @@ impl App {
             }
         }
     }
+    fn selected_folders(&self) -> Vec<String> {
+        FOLDERS
+            .iter()
+            .filter(|(ctrl, id, _)| {
+                self.available.iter().any(|s| s == id) && checked(self.window, *ctrl)
+            })
+            .map(|(_, id, _)| (*id).into())
+            .collect()
+    }
+    fn apply_folders(&mut self, folders: Vec<String>) {
+        self.available = folders;
+        for (ctrl, id, _) in FOLDERS {
+            check(self.window, ctrl, self.available.iter().any(|s| s == id));
+        }
+        check(self.window, KEEP_NAME, true);
+        check(self.window, NAME_SETTINGS, false);
+    }
     fn start(&mut self, operation: Operation) {
         let cancel = Arc::new(AtomicBool::new(false));
         let activity = Arc::new(Mutex::new(None));
@@ -356,6 +434,13 @@ impl App {
             Operation::Preview(p) => Some(p.clone()),
             _ => None,
         };
+        let name_settings = matches!(
+            &operation,
+            Operation::Restore {
+                name_settings: true,
+                ..
+            }
+        );
         let launched = std::thread::Builder::new()
             .name("transfer-worker".into())
             .spawn(move || {
@@ -365,18 +450,28 @@ impl App {
                     }
                 };
                 let outcome = match operation {
-                    Operation::Preview(p) => pc_transfer::preview(&p).map(Finished::Text),
+                    Operation::Preview(p) => {
+                        pc_transfer::preview_options(&p).map(Finished::Preview)
+                    }
                     Operation::Backup(p) => {
                         pc_transfer::backup_outcome(&p, &token, &mut progress).map(Finished::Backup)
                     }
-                    Operation::Restore { package, c, d } => pc_transfer::restore(
+                    Operation::Restore {
+                        package,
+                        c,
+                        d,
+                        folders,
+                        name_settings,
+                    } => pc_transfer::restore_selected(
                         &package,
+                        &folders,
                         c.as_deref(),
                         d.as_deref(),
+                        name_settings,
                         &token,
                         &mut progress,
                     )
-                    .map(Finished::Text),
+                    .map(Finished::Restore),
                 };
                 let _ = send.send(outcome);
             });
@@ -398,6 +493,7 @@ impl App {
             activity,
             result,
             preview,
+            name_settings,
             started: now,
             last_activity: now,
             displayed_seconds: None,
@@ -418,7 +514,8 @@ impl App {
         };
         if let Some(result) = result {
             let preview = job.preview.clone();
-            let was_preview = preview.is_some();
+            let name_settings = job.name_settings;
+            let cancelled = job.cancel.load(Ordering::Relaxed);
             self.job = None;
             let (status, detail) = match result {
                 Ok(Finished::Backup(done)) => {
@@ -462,18 +559,38 @@ impl App {
                         detail,
                     )
                 }
-                Ok(Finished::Text(detail)) => {
-                    if was_preview {
-                        self.previewed = preview;
-                    }
-                    (
-                        if was_preview {
-                            "預覽完成。請核對備份內容與還原位置。"
+                Ok(Finished::Preview(details)) => {
+                    self.previewed = preview;
+                    self.apply_folders(details.folder_ids);
+                    ("預覽完成。請勾選還原項目並確認電腦名稱選項。", details.text)
+                }
+                Ok(Finished::Restore(done)) => {
+                    let mut detail = done.message;
+                    if name_settings && done.complete && !cancelled {
+                        let code = unsafe {
+                            ShellExecuteW(
+                                self.window,
+                                wide("open").as_ptr(),
+                                wide("ms-settings:about").as_ptr(),
+                                null(),
+                                null(),
+                                SW_SHOWNORMAL,
+                            )
+                        } as isize;
+                        if code <= 32 {
+                            detail.push_str(&format!("\r\n無法開啟 Windows 名稱設定（代碼 {code}）。可到「設定 → 系統 → 關於」自行命名。"));
                         } else {
-                            "執行結果"
-                        },
-                        detail,
-                    )
+                            detail.push_str(
+                                "\r\n已開啟 Windows 名稱設定。請在 Windows 中決定是否重新命名。",
+                            );
+                        }
+                    } else if name_settings {
+                        detail.push_str("\r\n還原有未完成項目或已取消，Windows 名稱設定未開啟。");
+                    }
+                    ("執行結果", detail)
+                }
+                Err(detail) if name_settings => {
+                    ("無法完成", format!("{detail}\r\nWindows 名稱設定未開啟。"))
                 }
                 Err(detail) => ("無法完成", detail),
             };
@@ -544,6 +661,9 @@ impl App {
             PACKAGE => {
                 if self.restore && self.previewed.is_some() && self.previewed != path {
                     self.previewed = None;
+                    self.apply_folders(Vec::new());
+                    self.text(MANUAL_C, "");
+                    self.text(MANUAL_D, "");
                     self.text(OUTPUT, "請重新預覽這個備份資料夾。");
                     self.text(STATUS, "等待預覽");
                 }
@@ -580,6 +700,7 @@ impl App {
                 }
                 if id == PREVIEW {
                     self.previewed = None;
+                    self.apply_folders(Vec::new());
                     self.start(Operation::Preview(p));
                 } else if self.restore {
                     if self.previewed.as_ref() != Some(&p) {
@@ -587,6 +708,12 @@ impl App {
                     }
                     let c = edit_path(self.window, MANUAL_C);
                     let d = edit_path(self.window, MANUAL_D);
+                    let folders = self.selected_folders();
+                    if folders.is_empty() && c.is_none() && d.is_none() {
+                        self.text(STATUS, "請勾選資料夾或指定人工區目的地。");
+                        return;
+                    }
+                    let name_settings = checked(self.window, NAME_SETTINGS);
                     if [c.as_deref(), d.as_deref()]
                         .iter()
                         .flatten()
@@ -604,11 +731,27 @@ impl App {
                         p.map(|v| v.display().to_string())
                             .unwrap_or_else(|| "留待人工處理".into())
                     }
+                    let folder_names = FOLDERS
+                        .iter()
+                        .filter(|(_, id, _)| folders.iter().any(|s| s == id))
+                        .map(|(_, _, name)| *name)
+                        .collect::<Vec<_>>()
+                        .join("、");
                     let msg = format!(
-                        "從以下備份還原到目前登入帳號：\n{}\n\n人工 C 區：{}\n人工 D 區：{}\n\n確認開始？",
+                        "從以下備份還原到目前登入帳號：\n{}\n\n個人資料夾：{}\n人工 C 區：{}\n人工 D 區：{}\n\n電腦名稱：{}\n\n確認開始？",
                         p.display(),
+                        if folder_names.is_empty() {
+                            "未選取"
+                        } else {
+                            &folder_names
+                        },
                         target(c.as_deref()),
-                        target(d.as_deref())
+                        target(d.as_deref()),
+                        if name_settings {
+                            "還原成功後開啟 Windows 設定，由您自行命名"
+                        } else {
+                            "保留新電腦目前的名稱"
+                        }
                     );
                     if dialog(
                         self.window,
@@ -617,7 +760,13 @@ impl App {
                         MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION,
                     ) == IDYES
                     {
-                        self.start(Operation::Restore { package: p, c, d });
+                        self.start(Operation::Restore {
+                            package: p,
+                            c,
+                            d,
+                            folders,
+                            name_settings,
+                        });
                     }
                 } else {
                     self.start(Operation::Backup(p));
@@ -653,23 +802,20 @@ fn open(restore: bool) -> Result<(), String> {
         if RegisterClassW(&wc) == 0 {
             return Err(format!("註冊視窗失敗，代碼 {}", GetLastError()));
         }
-        let (mut x, mut y, mut width, mut height) = (CW_USEDEFAULT, CW_USEDEFAULT, 750, 475);
-        if !restore {
-            width = 900;
-            height = 650;
-            let mut area: RECT = zeroed();
-            if SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut area as *mut RECT).cast(), 0) != 0 {
-                width = width.min(area.right - area.left);
-                height = height.min(area.bottom - area.top);
-                x = area.left + (area.right - area.left - width) / 2;
-                y = area.top + (area.bottom - area.top - height) / 2;
-            }
+        let (mut x, mut y) = (CW_USEDEFAULT, CW_USEDEFAULT);
+        let (mut width, mut height) = if restore { (820, 610) } else { (900, 650) };
+        let mut area: RECT = zeroed();
+        if SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut area as *mut RECT).cast(), 0) != 0 {
+            width = width.min(area.right - area.left);
+            height = height.min(area.bottom - area.top);
+            x = area.left + (area.right - area.left - width) / 2;
+            y = area.top + (area.bottom - area.top - height) / 2;
         }
         let window = CreateWindowExW(
             WS_EX_CONTROLPARENT,
             class.as_ptr(),
             wide(if restore {
-                "換機還原"
+                concat!("換機還原 ", env!("CARGO_PKG_VERSION"))
             } else {
                 concat!("通用 Windows 備份工具 ", env!("CARGO_PKG_VERSION"))
             })
@@ -714,24 +860,50 @@ fn open(restore: bool) -> Result<(), String> {
         control(window, BROWSE, "BUTTON", "瀏覽…", button)?;
         if restore {
             for (label, id, browse, title) in [
-                (C_LABEL, MANUAL_C, BROWSE_C, "人工 C 區（留白略過）"),
-                (D_LABEL, MANUAL_D, BROWSE_D, "人工 D 區（留白略過）"),
+                (C_LABEL, MANUAL_C, BROWSE_C, "人工 C 區（選填）"),
+                (D_LABEL, MANUAL_D, BROWSE_D, "人工 D 區（選填）"),
             ] {
                 control(window, label, "STATIC", title, 0)?;
                 control(window, id, "EDIT", "", edit)?;
                 control(window, browse, "BUTTON", "瀏覽…", button)?;
             }
+            control(window, FOLDER_LABEL, "STATIC", "要還原的個人資料夾", 0)?;
+            for (id, _, title) in FOLDERS {
+                control(
+                    window,
+                    id,
+                    "BUTTON",
+                    title,
+                    WS_TABSTOP | BS_AUTOCHECKBOX as u32,
+                )?;
+            }
+            control(window, NAME_LABEL, "STATIC", "電腦名稱", 0)?;
+            control(
+                window,
+                KEEP_NAME,
+                "BUTTON",
+                "保留新電腦目前的名稱",
+                WS_TABSTOP | WS_GROUP | BS_AUTORADIOBUTTON as u32,
+            )?;
+            control(
+                window,
+                NAME_SETTINGS,
+                "BUTTON",
+                "還原後開啟 Windows 名稱設定，由我命名",
+                BS_AUTORADIOBUTTON as u32,
+            )?;
+            check(window, KEEP_NAME, true);
         }
         control(
             window,
             STATUS,
             "STATIC",
             if restore {
-                "選取備份資料夾後，先預覽內容。"
+                "選取備份資料夾並按「預覽備份內容」，即可勾選還原項目。"
             } else {
                 "按下開始，在目的地建立本次備份資料夾。"
             },
-            0,
+            WS_GROUP,
         )?;
         control(
             window,
@@ -792,7 +964,33 @@ fn open(restore: bool) -> Result<(), String> {
         control(window, CANCEL, "BUTTON", "取消工作", button)?;
         let body_font = UiFont::new(16, FW_NORMAL);
         let heading_font = UiFont::new(27, FW_SEMIBOLD);
-        if !restore {
+        if restore {
+            for id in [
+                CAPTION,
+                PACKAGE,
+                BROWSE,
+                C_LABEL,
+                D_LABEL,
+                MANUAL_C,
+                MANUAL_D,
+                BROWSE_C,
+                BROWSE_D,
+                FOLDER_LABEL,
+                NAME_LABEL,
+                KEEP_NAME,
+                NAME_SETTINGS,
+                STATUS,
+                OUTPUT,
+                PREVIEW,
+                START,
+                CANCEL,
+            ]
+            .into_iter()
+            .chain(FOLDERS.iter().map(|(ctrl, _, _)| *ctrl))
+            {
+                body_font.apply(window, id);
+            }
+        } else {
             for id in [
                 SCOPE,
                 CAPTION,
@@ -822,6 +1020,7 @@ fn open(restore: bool) -> Result<(), String> {
             window,
             restore,
             previewed: None,
+            available: Vec::new(),
             job: None,
         };
         app.refresh();
