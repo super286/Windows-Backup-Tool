@@ -54,6 +54,14 @@ struct Manifest {
     printers: Option<printers::PrinterBackup>,
 }
 
+impl Manifest {
+    fn printer_inventory(&self) -> Option<&printers::PrinterBackup> {
+        self.printers.as_ref().filter(|p| {
+            p.printer_count > 0 && p.inventory.as_deref() == Some("Printers/inventory.json")
+        })
+    }
+}
+
 fn label(id: &str) -> Result<&'static str, String> {
     IDS.iter()
         .find(|(k, _)| *k == id)
@@ -130,7 +138,7 @@ fn read_manifest(package: &Path) -> Result<Manifest, String> {
             return Err("還原清單的目錄或項目無效".into());
         }
     }
-    if m.folders.is_empty() {
+    if m.folders.is_empty() && m.printer_inventory().is_none() {
         return Err("備份清單沒有資料項目".into());
     }
     Ok(m)
@@ -554,11 +562,13 @@ pub fn backup(
 pub struct RestorePreview {
     pub text: String,
     pub folder_ids: Vec<String>,
+    pub has_printer_inventory: bool,
 }
 
 pub fn preview_options(package: &Path) -> Result<RestorePreview, String> {
     platform::check_interactive_identity()?;
     let m = read_manifest(package)?;
+    let has_printer_inventory = m.printer_inventory().is_some();
     let mut text = format!(
         "舊機：{}　新機：{}　來源備份：{}\r\n",
         m.computer,
@@ -584,19 +594,105 @@ pub fn preview_options(package: &Path) -> Result<RestorePreview, String> {
     if let Some(report) = &m.printers {
         write!(text, "\r\n{}", report.summary()).unwrap();
         if report.inventory.is_some() && report.printer_count > 0 {
-            text.push_str("\r\n如需安裝印表機，請依備份內 Printers 的對照資料在新機處理。");
+            text.push_str("\r\n可勾選要裝回的印表機，依 Printers 的對照資料還原。");
         }
     }
-    Ok(RestorePreview { text, folder_ids })
+    Ok(RestorePreview {
+        text,
+        folder_ids,
+        has_printer_inventory,
+    })
 }
 
 pub fn preview(package: &Path) -> Result<String, String> {
     preview_options(package).map(|result| result.text)
 }
 
+/// An administrator may install machine-wide printers for another signed-in user.
+/// This preview does not resolve or offer either account's personal folders.
+pub fn preview_printer_package(package: &Path) -> Result<RestorePreview, String> {
+    let m = read_manifest(package)?;
+    let report = m
+        .printer_inventory()
+        .ok_or("這份備份沒有可用的印表機清單。")?;
+    Ok(RestorePreview {
+        text: format!("來源電腦：{}\r\n{}", m.computer, report.summary()),
+        folder_ids: Vec::new(),
+        has_printer_inventory: true,
+    })
+}
+
 pub struct RestoreCompletion {
     pub message: String,
     pub complete: bool,
+}
+
+/// Printer restore can run by itself, without touching the user's files or computer name.
+pub fn restore_printers(
+    package: &Path,
+    names: &[String],
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(String),
+) -> Result<RestoreCompletion, String> {
+    let manifest = read_manifest(package)?;
+    if manifest.printer_inventory().is_none() {
+        return Err("這份備份沒有可用的印表機清單。".into());
+    }
+    if names.is_empty() {
+        return Err("請先勾選要還原的印表機。".into());
+    }
+    let mut log = format!(
+        "印表機還原\r\n備份目錄：{}\r\n來源電腦：{}\r\n選取：{}\r\n",
+        package.display(),
+        manifest.computer,
+        names.join("、")
+    );
+    let mut report_progress = |message: String| {
+        let _ = write!(log, "{message}\r\n");
+        progress(message);
+    };
+    let run = printers::restore_selected(package, names, cancel, &mut report_progress);
+    let complete = matches!(run, Ok(true)) && !cancel.load(Ordering::Relaxed);
+    if let Err(error) = run {
+        let _ = write!(log, "{error}\r\n");
+    }
+    let heading = if cancel.load(Ordering::Relaxed) {
+        "已停止印表機還原，請核對已完成的項目。"
+    } else if complete {
+        "所選印表機已還原。"
+    } else {
+        "印表機還原有未完成的項目。"
+    };
+    let mut result = RestoreCompletion {
+        complete,
+        message: format!("{heading}\r\n{log}"),
+    };
+    // Resolve the account's Windows known folder in the privileged process.
+    let record = platform::known_folder("local_app_data").and_then(|base| {
+        save_restore_report(&base, "printers-", &result.message).map_err(|e| e.to_string())
+    });
+    attach_report_path(&mut result, record);
+    Ok(result)
+}
+
+fn save_restore_report(base: &Path, prefix: &str, message: &str) -> std::io::Result<PathBuf> {
+    let dir = base.join("PC-Transfer").join("Reports");
+    let _guard = transfer::pin_output_directory(&dir)?;
+    let mut file = tempfile::Builder::new()
+        .prefix(prefix)
+        .suffix(".txt")
+        .tempfile_in(&dir)?;
+    file.write_all(message.as_bytes())?;
+    let (_, path) = file.keep()?;
+    Ok(path)
+}
+
+fn attach_report_path(result: &mut RestoreCompletion, record: Result<PathBuf, String>) {
+    let note = match record {
+        Ok(path) => format!("結果紀錄：{}", path.display()),
+        Err(e) => format!("無法保存結果紀錄：{e}"),
+    };
+    result.message = format!("{note}\r\n{}", result.message);
 }
 
 fn run_restore(
@@ -843,30 +939,37 @@ fn restore_system(
     } else {
         "電腦名稱：本次還原未完整完成，保留新機名稱。\r\n"
     });
-    let record = || -> std::io::Result<PathBuf> {
-        let base = std::env::var_os("LOCALAPPDATA")
-            .ok_or_else(|| std::io::Error::other("找不到本機應用程式資料夾"))?;
-        let dir = PathBuf::from(base).join("PC-Transfer").join("Reports");
-        fs::create_dir_all(&dir)?;
-        let mut file = tempfile::Builder::new()
-            .prefix("restore-")
-            .suffix(".txt")
-            .tempfile_in(dir)?;
-        file.write_all(result.message.as_bytes())?;
-        let (_, path) = file.keep()?;
-        Ok(path)
-    };
-    let note = match record() {
-        Ok(path) => format!("結果紀錄：{}", path.display()),
-        Err(e) => format!("無法保存結果紀錄：{e}"),
-    };
-    result.message = format!("{note}\r\n{}", result.message);
+    let record = std::env::var_os("LOCALAPPDATA")
+        .ok_or_else(|| "找不到本機應用程式資料夾".to_string())
+        .and_then(|base| {
+            save_restore_report(Path::new(&base), "restore-", &result.message)
+                .map_err(|e| e.to_string())
+        });
+    attach_report_path(&mut result, record);
     Ok(result)
 }
 
 #[cfg(test)]
 mod backup_workflow_tests {
     use super::*;
+
+    #[test]
+    fn printer_only_preview_accepts_the_backed_up_inventory_before_any_installation() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut record = serde_json::json!({
+            "format_version":1,"computer":"OLD-PC","folders":[],"status":"partial",
+            "printers":{"status":"partial","printer_count":1,"inventory":"Printers/inventory.json","detail":"一台"}
+        });
+        let manifest = dir.path().join(MANIFEST);
+        fs::write(&manifest, serde_json::to_vec(&record).unwrap()).unwrap();
+        let preview = preview_printer_package(dir.path()).unwrap();
+        assert!(preview.has_printer_inventory && preview.folder_ids.is_empty());
+        assert!(preview.text.contains("OLD-PC"));
+        assert!(restore_printers(dir.path(), &[], &AtomicBool::new(false), &mut |_| {}).is_err());
+        record["printers"]["inventory"] = "../other.json".into();
+        fs::write(&manifest, serde_json::to_vec(&record).unwrap()).unwrap();
+        assert!(preview_printer_package(dir.path()).is_err());
+    }
 
     fn assert_backup_ending(
         done: &BackupCompletion,

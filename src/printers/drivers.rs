@@ -13,7 +13,7 @@ use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
     SetupGetInfDriverStoreLocationW, SetupGetInfPublishedNameW,
 };
 
-fn setup_path(input: &Path, published: bool) -> Result<PathBuf, String> {
+pub(super) fn setup_path(input: &Path, published: bool) -> Result<PathBuf, String> {
     let input = input
         .as_os_str()
         .encode_wide()
