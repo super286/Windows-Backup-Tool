@@ -1,0 +1,6 @@
+[build]
+# Keep host-side procedural macros separate from the portable Windows binaries.
+target = "x86_64-pc-windows-msvc"
+
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

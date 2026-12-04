@@ -2,6 +2,8 @@
 
 Rust 開發分支提供 Windows 11 x64 的個人檔案備份與還原測試版。以實際接收或提供資料的 Windows 帳號操作。建置方式為 `cargo build --release --locked`，測試方式為 `cargo test --locked`。
 
+Windows x64 版靜態連結 MSVC 執行階段。發佈時取用 `target/x86_64-pc-windows-msvc/release` 中的兩支 EXE，並在建置機以 `python scripts/check_portable.py target/x86_64-pc-windows-msvc/release` 核對成品（檢查工具使用 Python 套件 `pefile`）。使用端可直接執行 EXE。
+
 1. 舊機從要存放備份的位置開啟 `Backup.exe`，直接按「開始備份」。程式會在 EXE 旁建立獨立的 `PC-Backup-…` 資料夾，適用於本機、UNC 共用目錄及 Windows 可寫入的同步資料夾。需要改存別處時，可手動輸入或按「瀏覽」。完成後預設開啟本次資料夾，請核對結果中的讀取失敗或缺漏。
 2. 將額外檔案依原相對路徑放入 `drive_C`、`drive_D`，把整個備份資料夾帶往新機。它包含使用者資料與舊機網路設定，請按現場資料權限保管。
 3. 新機登入接收資料的帳號，開啟 `Restore.exe` 並選取內含 `backup-manifest.json` 的目錄。預覽會顯示舊機名稱與各個人資料夾在新機的實際位置。若要還原人工區，分別指定目的地，留白表示自行處理。
